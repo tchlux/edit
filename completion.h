@@ -23,4 +23,5 @@ void set_status(edit_state *e, const char *fmt, ...);
 void render(edit_state *e);
 
 int cmd_complete(edit_state *e, int key);
+void score_region(edit_stream source, size_t start, size_t end);
 #endif

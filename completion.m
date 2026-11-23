@@ -1,8 +1,9 @@
-// Inline code completion for Edit. Build with Foundation and libcurl.
+// Inline code completion and region scoring for Edit. Build with Foundation and libcurl.
 // Only an explicit editor command sends context to Light. All network activity,
 // retry state, prompt construction, and stream decoding live in this module.
 #import <Foundation/Foundation.h>
 #include <curl/curl.h>
+#include <math.h>
 #include <unistd.h>
 #include "completion.h"
 
@@ -49,7 +50,7 @@ static NSString *completion_prompt(edit_stream s) {
 typedef struct {
   CURL *http;
   NSMutableData *line, *output, *failure;
-  bool done;
+  bool scoring, done;
   const char *error;
 } completion_stream;
 
@@ -60,6 +61,10 @@ static size_t receive_data(char *bytes, size_t size, size_t count, void *context
   curl_easy_getinfo(s->http, CURLINFO_RESPONSE_CODE, &status);
   if (status != 200) {
     if (s->failure.length + len <= 65536) [s->failure appendBytes:bytes length:len];
+    return len;
+  }
+  if (s->scoring) {
+    [s->output appendBytes:bytes length:len];
     return len;
   }
   for (size_t at = 0; at < len;) {
@@ -105,29 +110,49 @@ const char *light_url(void) {
   return "";
 }
 
-static void completion_run(edit_stream source) {
-  @autoreleasepool {
-    NSString *prompt = completion_prompt(source);
-    if (!prompt) {
-      set_status(source.editor, "completion needs UTF-8 text");
+static void score_status(edit_state *e, NSData *data) {
+  NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+  NSArray *tokens = [reply isKindOfClass:NSDictionary.class] ? reply[@"tokens"] : nil;
+  if (![tokens isKindOfClass:NSArray.class] || !tokens.count) {
+    set_status(e, "score response has no tokens");
+    return;
+  }
+  double total = 0;
+  unsigned long scored = 0;
+  for (NSDictionary *token in tokens) {
+    id value = [token isKindOfClass:NSDictionary.class] ? token[@"probability"] : nil;
+    if (value == NSNull.null) continue; // The first token can have no preceding context.
+    double prob = [value isKindOfClass:NSNumber.class] ? [value doubleValue] : NAN;
+    if (!(prob >= 0 && prob <= 1)) {
+      set_status(e, "invalid token probability in score response");
       return;
     }
-    NSData *body = [NSJSONSerialization dataWithJSONObject:@{
-      @"messages": @[@{@"role": @"user", @"content": prompt}], @"stream": @YES,
-      @"reasoning_effort": @"none"
-    } options:0 error:nil];
+    total += prob ? log(prob) : -INFINITY;
+    scored++;
+  }
+  if (!scored) set_status(e, "no scorable tokens");
+  else if (scored < tokens.count)
+    set_status(e, "score %.2f%% (%lu of %lu tokens)", 100 * exp(total / scored), scored, (unsigned long)tokens.count);
+  else set_status(e, "score %.2f%% (%lu token%s)", 100 * exp(total / scored), scored, scored == 1 ? "" : "s");
+}
+
+static void light_post(edit_stream source, const char *url, NSData *body, bool scoring) {
+  @autoreleasepool {
+    const char *operation = scoring ? "score" : "completion";
     CURL *http = curl_easy_init();
     CURLM *multi = curl_multi_init();
     struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/json");
-    const char *result = "completion could not start";
+    const char *result = scoring ? "score could not start" : "completion could not start";
+    const char *canceled_message = scoring ? "score canceled" : "completion canceled";
     if (http && multi && headers && body) {
-      completion_stream stream = {http, [NSMutableData data], [NSMutableData data], [NSMutableData data], false, NULL};
-      curl_easy_setopt(http, CURLOPT_URL, light_url());
+      completion_stream stream = {http, [NSMutableData data], [NSMutableData data], [NSMutableData data], scoring, false, NULL};
+      curl_easy_setopt(http, CURLOPT_URL, url);
       curl_easy_setopt(http, CURLOPT_NOPROXY, "*");
       curl_easy_setopt(http, CURLOPT_HTTPHEADER, headers);
       curl_easy_setopt(http, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body.length);
       curl_easy_setopt(http, CURLOPT_COPYPOSTFIELDS, body.bytes);
       curl_easy_setopt(http, CURLOPT_CONNECTTIMEOUT, 5L);
+      if (scoring) curl_easy_setopt(http, CURLOPT_TIMEOUT, 190L);
       curl_easy_setopt(http, CURLOPT_WRITEFUNCTION, receive_data);
       curl_easy_setopt(http, CURLOPT_WRITEDATA, &stream);
       NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 190;
@@ -139,10 +164,10 @@ static void completion_run(edit_stream source) {
         while (running && rc == CURLM_OK) {
           if (!edit_stream_write(&source, NULL, 0)) { canceled = true; break; }
           @autoreleasepool { rc = curl_multi_perform(multi, &running); }
-          if (stream.output.length && !edit_stream_write(&source, stream.output.bytes, stream.output.length)) {
-            canceled = true; break;
+          if (!scoring && stream.output.length) {
+            if (!edit_stream_write(&source, stream.output.bytes, stream.output.length)) { canceled = true; break; }
+            stream.output.length = 0;
           }
-          stream.output.length = 0;
           if (running && rc == CURLM_OK) rc = curl_multi_poll(multi, &input, 1, 100, NULL);
         }
         int queued = 0;
@@ -151,11 +176,15 @@ static void completion_run(edit_stream source) {
         long code = 0;
         curl_easy_getinfo(http, CURLINFO_RESPONSE_CODE, &code);
         curl_multi_remove_handle(multi, http);
-        if (canceled) { result = "completion canceled"; break; }
+        if (canceled) { result = canceled_message; break; }
         if (stream.error) { result = stream.error; break; }
         if (rc != CURLM_OK) { result = curl_multi_strerror(rc); break; }
         if (transfer != CURLE_OK) { result = curl_easy_strerror(transfer); break; }
-        if (code == 200) { result = stream.done ? "completion finished" : "completion stream interrupted"; break; }
+        if (code == 200) {
+          if (scoring) { score_status(source.editor, stream.output); result = NULL; }
+          else result = stream.done ? "completion finished" : "completion stream interrupted";
+          break;
+        }
 
         // Light does not retain a cold-start request. Replay only retryable admissions.
         NSDictionary *reply = stream.failure.length ? [NSJSONSerialization JSONObjectWithData:stream.failure options:0 error:nil] : nil;
@@ -168,16 +197,16 @@ static void completion_run(edit_stream source) {
             ![guidance[@"retryable"] boolValue] || retry > deadline) {
           NSDictionary *error = [reply isKindOfClass:NSDictionary.class] ? reply[@"error"] : nil;
           NSString *reason = [error isKindOfClass:NSDictionary.class] ? error[@"code"] : nil;
-          set_status(source.editor, "completion HTTP %ld %s", code,
+          set_status(source.editor, "%s HTTP %ld %s", operation, code,
                      [reason isKindOfClass:NSString.class] ? reason.UTF8String : "");
           result = NULL; break;
         }
         stream.failure.length = 0;
-        set_status(source.editor, "completion HTTP %ld; retrying in %llds (any key cancels)", code, (long long)delay);
+        set_status(source.editor, "%s HTTP %ld; retrying in %llds (any key cancels)", operation, code, (long long)delay);
         render(source.editor);
         while (NSProcessInfo.processInfo.systemUptime < retry && edit_stream_write(&source, NULL, 0))
           curl_multi_poll(multi, &input, 1, 100, NULL);
-        if (!edit_stream_write(&source, NULL, 0)) { result = "completion canceled"; break; }
+        if (!edit_stream_write(&source, NULL, 0)) { result = canceled_message; break; }
       }
     }
     if (result) set_status(source.editor, "%s", result);
@@ -199,6 +228,45 @@ int cmd_complete(edit_state *e, int key) {
   kill_push(e, source.document, start, source.insert_at);
   set_status(e, "completing (any key cancels)");
   render(e);
-  completion_run(source);
+  @autoreleasepool {
+    NSString *prompt = completion_prompt(source);
+    if (!prompt) return set_status(e, "completion needs UTF-8 text"), 0;
+    NSData *body = [NSJSONSerialization dataWithJSONObject:@{
+      @"messages": @[@{@"role": @"user", @"content": prompt}], @"stream": @YES,
+      @"reasoning_effort": @"none"
+    } options:0 error:nil];
+    light_post(source, light_url(), body, false);
+  }
   return 0;
+}
+
+void score_region(edit_stream source, size_t start, size_t end) {
+  @autoreleasepool {
+    const char *url = light_url();
+    if (!*url) {
+      set_status(source.editor, "set EDIT_COMPLETION_URL or ~/.edit/completion-url");
+      return;
+    }
+    NSURLComponents *endpoint = [NSURLComponents componentsWithString:@(url)];
+    NSString *path = endpoint.percentEncodedPath;
+    NSString *chat = @"/v1/chat/completions";
+    endpoint.percentEncodedPath = [path hasSuffix:chat] ?
+      [[path substringToIndex:path.length - chat.length] stringByAppendingString:@"/v1/score"] : @"/v1/score";
+    NSString *score_url = endpoint.URL.absoluteString;
+    if (!score_url) {
+      set_status(source.editor, "invalid score URL");
+      return;
+    }
+
+    NSString *prefix = excerpt(source, 0, start);
+    NSString *text = excerpt(source, start, end);
+    if (!prefix || !text) {
+      set_status(source.editor, "score needs UTF-8 text");
+      return;
+    }
+    NSData *body = [NSJSONSerialization dataWithJSONObject:@{@"prefix": prefix, @"text": text} options:0 error:nil];
+    set_status(source.editor, "scoring (any key cancels)");
+    render(source.editor);
+    light_post(source, score_url.UTF8String, body, true);
+  }
 }

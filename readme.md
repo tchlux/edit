@@ -153,6 +153,13 @@ Edit sends the filename, first ten lines, and up to twenty lines on each side
 of the cursor to the configured server. A rewrite also includes the complete selection.
 Inline completion and chat both use the server’s default model initially.
 
+Use `M-x chat-score-region` to score the selected text with Light. With no
+selection, Edit selects the display row at the cursor and the rows immediately
+above and below it, using the pane’s wrapping. Edit sends the full buffer
+prefix before the selection and the selected text to `/v1/score`. The
+minibuffer shows the geometric mean of the scored token probabilities as a
+percentage.
+
 Set `EDIT_COMPLETION_URL` to the full HTTP(S) chat completions endpoint. For a
 persistent default shared by terminal launches and Finder launches of Edit.app,
 put the URL alone on one line in `~/.edit/completion-url`. For example, a server

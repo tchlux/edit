@@ -1,10 +1,13 @@
 """Exercise Edit's completion keybinding through a real terminal. Pass --live to use Light."""
+import fcntl
 import json
 import os
 import pty
 import select
+import struct
 import subprocess
 import sys
+import termios
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -36,6 +39,7 @@ def wait_for(fd: int, needle: bytes, timeout: float = 8) -> None:
 
 
 requests = []
+scores = []
 outcomes = iter(["cold", "success", "hold", "truncated", "cold"])
 release = threading.Event()
 
@@ -47,9 +51,22 @@ class Light(BaseHTTPRequestHandler):
     #   (None): writes one response to the HTTP stream
     #
     def do_POST(self) -> None:
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/v1/score":
+            scores.append(body)
+            if len(scores) == 1:
+                self.send_response(503)
+                self.send_header("Retry-After", "1")
+                self.end_headers()
+                self.wfile.write(b'{"guidance":{"retryable":true}}')
+            else:
+                self.send_response(200)
+                self.end_headers()
+                probabilities = [0.25, 1] if body["prefix"] else [None, 0.25]
+                self.wfile.write(json.dumps({"tokens": [{"probability": p} for p in probabilities]}).encode())
+            return
         assert self.path == "/v1/chat/completions"
-        body = self.rfile.read(int(self.headers["Content-Length"]))
-        requests.append(json.loads(body))
+        requests.append(body)
         outcome = next(outcomes)
         if outcome == "cold":
             self.send_response(503)
@@ -78,7 +95,8 @@ with TemporaryDirectory() as directory:
     root = Path(directory)
     path = root / "square.c"
     before = "".join(f"// before-{i:02}\n" for i in range(40))
-    after = "".join(f"// after-{i:02}\n" for i in range(25))
+    wrapped = [letter * 56 + " " for letter in "abcδe"]
+    after = "".join(f"// after-{i:02}\n" for i in range(25)) + "".join(wrapped) + "\n"
     path.write_text("int square(int x) { return ; }\n" if live else before + "old!\n" + after)
     env = dict(os.environ, HOME=directory, EDIT_RECENT=str(root / "recent"), EDIT_SESSION="")
     # Keep the test's kill ring private, including when running outside the sandbox.
@@ -94,6 +112,7 @@ with TemporaryDirectory() as directory:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         env["EDIT_COMPLETION_URL"] = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
     master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     proc = subprocess.Popen([binary, path], stdin=slave, stdout=slave, stderr=slave, env=env)
     os.close(slave)
     try:
@@ -114,8 +133,12 @@ with TemporaryDirectory() as directory:
             subprocess.run([root / "square"], check=True)
             print(result.rstrip())
         else:
-            # Select backwards so point and the insertion end differ.
-            os.write(master, b"\x0e" * 40 + b"\x06\x06\x06\x00\x02\x02\x02\x1bxchat-completion\r")
+            # Score a backward selection using the entire prefix, then complete it.
+            os.write(master, b"\x0e" * 40 + b"\x06\x06\x06\x00\x02\x02\x02\x1bxchat-score-region\r")
+            wait_for(master, b"score 50.00% (2 tokens)")
+            assert scores == [{"prefix": before, "text": "old"}] * 2
+            assert not (root / "clip").exists()
+            os.write(master, b"\x1bxchat-completion\r")
             wait_for(master, b"completion finished")
             os.write(master, b"\x18\x13")
             wait_for(master, b"saved")
@@ -140,6 +163,8 @@ with TemporaryDirectory() as directory:
             assert path.read_text() == before + "Z αold!\n" + after
             os.write(master, b"\x1bxchat-completion\r")
             wait_for(master, b"completion stream interrupted")
+            os.write(master, b"\x18\x13")
+            wait_for(master, b"saved")
 
             # Cancel a cold request via the named command, then check the read-only guard.
             os.write(master, b"\x1bxchat-completion\r")
@@ -147,6 +172,18 @@ with TemporaryDirectory() as directory:
             os.write(master, b"\x07\x03\x12\x1bxchat-completion\r")
             wait_for(master, b"select an editable source buffer")
             assert len(requests) == 5
+
+            # Three display rows in the middle of one word-wrapped logical line.
+            os.write(master, b"\x07\x03\x17\x03\x17\x1b>\x10\x10\x10\x1bxchat-score-region\r")
+            wait_for(master, b"score 50.00% (2 tokens)")
+            content = path.read_text()
+            assert scores[-1] == {"prefix": content[:content.index(wrapped[1])],
+                                  "text": "".join(wrapped[1:4])}
+
+            # At the start of an unwrapped buffer only two rows exist in the range.
+            os.write(master, b"\x07\x1b<\x03\x17\x1bxchat-score-region\r")
+            wait_for(master, b"score 25.00% (1 of 2 tokens)")
+            assert scores[-1] == {"prefix": "", "text": "".join(before.splitlines(keepends=True)[:2])}
         os.write(master, b"\x18\x03\x18\x03")
         wait_for(master, b"\x1b[?1049l")
         assert proc.wait(timeout=5) == 0

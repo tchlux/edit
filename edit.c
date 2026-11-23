@@ -7161,6 +7161,7 @@ static const char HELP_TEXT[] =
   "  C-x r                             redo\n"
 #ifdef EDIT_COMPLETION
   "  M-x chat-completion               stream code completion (any key cancels)\n"
+  "  M-x chat-score-region             score selection or three visible rows\n"
 #endif
   "  C-c x                             run shell command\n"
   "  C-c C-r                           toggle read only\n"
@@ -7609,6 +7610,35 @@ bool edit_stream_write(edit_stream *s, const char *text, size_t len) {
 }
 
 #ifdef EDIT_COMPLETION
+static int cmd_score_region(edit_state *e, int key) {
+  (void)key;
+  buffer *b = active_buffer(e);
+  if (b->chat || (b->kind != BUFFER_FILE && b->kind != BUFFER_SCRATCH))
+    return set_status(e, "select a source buffer"), 0;
+  pane *p = active_pane(e);
+  size_t start, end;
+  if (!region_range(p, &start, &end)) {
+    if (p->wrap) {
+      size_t width = pane_wrap_width(e, p);
+      size_t row = visual_row_at_cursor(e, p, width);
+      start = visual_row_prev(e, p, row, width);
+      end = visual_row_next(e, p, visual_row_next(e, p, row, width), width);
+    } else {
+      start = prev_line(b, p->cursor);
+      end = next_line(b, next_line(b, p->cursor));
+    }
+    if (start == end) return set_status(e, "no text to score"), 0;
+    p->cursor = start;
+    p->mark = end;
+    p->mark_active = true;
+    p->mouse_mark = false;
+    p->wrap_end = 0;
+    p->preferred_col = SIZE_MAX;
+  }
+  score_region((edit_stream){.editor = e, .document = b}, start, end);
+  return 0;
+}
+
 #include "chat_editor.inc"
 #endif
 
@@ -7659,6 +7689,7 @@ static binding bindings[] = {
   {{KEY_CTRL('_'), 0}, 1, cmd_undo, "undo"},
 #ifdef EDIT_COMPLETION
   {{0,0}, 0, cmd_complete, "chat-completion"},
+  {{0,0}, 0, cmd_score_region, "chat-score-region"},
   {{0,0}, 0, cmd_chat_annotate, "chat-annotate"},
   {{CHAT_OPEN,0}, 0, chat_command, "chat-open"},
   {{CHAT_NEW,0}, 0, chat_command, "chat-new"},
