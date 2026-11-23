@@ -244,6 +244,18 @@ with tempfile.TemporaryDirectory() as directory:
             replay = sent[-1]["messages"]
             assert replay[-2]["reasoning_content"] == "Still thinking." and "never.c" in replay[-2]["content"]
             assert "tool_calls" not in replay[-2] and replay[-1]["content"] == "unsent draft"
+            # Another window claims the new chat's archive before we save it.
+            os.write(fd, b"\x1bxchat-new\r")
+            wait(b"chat-3.editchat")
+            occupied = root / "chat-3.editchat"
+            occupied.write_text("another window's chat")
+            os.write(fd, b"unsavable draft\x18k")
+            assert b"unsavable draft" in wait(b"save failed")
+            os.write(fd, b"\x03k")
+            wait(b"killed")
+            os.write(fd, b"\x18\x02")
+            assert b"chat-3.editchat" not in wait(b"*buffers*")
+            assert occupied.read_text() == "another window's chat"
     finally:
         release.set()
         hold.set()

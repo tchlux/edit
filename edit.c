@@ -6608,10 +6608,9 @@ static int cmd_find_file(edit_state * e, int key) {
   return 0;
 }
 
-static int cmd_kill_buffer(edit_state * e, int key) {
+static int kill_buffer(edit_state * e, bool save) {
   int dead = active_pane(e)->buffer;
   buffer * b = active_buffer(e);
-  (void) key;
   if (b->kind == BUFFER_LIST) return set_status(e, "read only"), 0;
   if (b->kind == BUFFER_REVIEW && b->review_source >= 0)
     e->buffers[b->review_source].comments_visible = false;
@@ -6623,7 +6622,10 @@ static int cmd_kill_buffer(edit_state * e, int key) {
     set_status(e, "scratch");
     return 0;
   }
-  if (save_current_file(e) != 0) return 0;
+  if (save && save_current_file(e) != 0) {
+    if (b->chat) set_status(e, "save failed; C-c k discards chat");
+    return 0;
+  }
 
   int next = previous_real_buffer(e, dead);
   if (next < 0 || next == dead) next = ensure_scratch(e);
@@ -6655,6 +6657,19 @@ static int cmd_kill_buffer(edit_state * e, int key) {
   refresh_buffer_list(e);
   return 0;
 }
+
+static int cmd_kill_buffer(edit_state * e, int key) {
+  (void) key;
+  return kill_buffer(e, true);
+}
+
+#ifdef EDIT_COMPLETION
+static int cmd_kill_chat(edit_state * e, int key) {
+  (void) key;
+  if (!active_buffer(e)->chat) return set_status(e, "select a chat buffer first"), 0;
+  return kill_buffer(e, false);
+}
+#endif
 
 static int selected_buffer(edit_state * e) {
   size_t line;
@@ -7163,6 +7178,7 @@ static const char HELP_TEXT[] =
   "  chat-clear / chat-save-as         clear context / save at a chosen path\n"
   "  C-c C-c / C-g                     send draft / stop chat generation\n"
   "  C-c p / C-c n                     previous / next chat section\n"
+  "  C-c k                             kill chat without saving\n"
 #endif
   "  toggle-syntax-highlighting        toggle colors in the current buffer\n"
   "  toggle-spell-checking             toggle spelling in the current buffer\n"
@@ -7624,6 +7640,7 @@ static binding bindings[] = {
   {{CHAT_SEND,0}, 0, chat_command, "chat-send"},
   {{KEY_CTRL('c'),'p'}, 2, chat_command, "chat-previous"},
   {{KEY_CTRL('c'),'n'}, 2, chat_command, "chat-next"},
+  {{KEY_CTRL('c'),'k'}, 2, cmd_kill_chat, "kill-chat"},
 #endif
   {{KEY_CTRL('c'), 'e'}, 2, cmd_suggested, "suggested"},
   {{KEY_CTRL('c'), 'c'}, 2, cmd_comment, "comment"},

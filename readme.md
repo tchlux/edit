@@ -190,6 +190,7 @@ while a response streams.
 | `M-x chat-new` | Start a separate session in a new buffer |
 | `M-x chat-clear` | Clear the current conversation and draft, retaining its original system prompt |
 | `C-x C-s` / `M-x chat-save-as` | Save to the buffer's numbered chat file, or choose a new path |
+| `C-c k` | Kill the chat buffer without saving |
 
 Open a saved chat with `C-x C-f` or `./edit path`. Its single file contains
 the system prompt, model, reasoning effort, tool definitions, messages,
