@@ -2043,6 +2043,50 @@ printf '#.Title\n\n##.Summary\n..alpha.beta.gamma.delta.epsilon.zeta.eta.theta.i
 printf '..alpha...beta.gamma\ndelta.epsilon.zeta.eta.theta.iota.kappa.lambda.mu.nu.xi|\n\nnext\n%s 2:56\n%s\n' \
   "$base" "$(foot 90 "undo")" | cmp -s - "$out"
 
+# Fill one comment paragraph and leave its separators, table, and adjacent code intact.
+swift="$dir/fill.swift"
+cat > "$swift" <<'SWIFT'
+// Reminders helper daemon.
+//
+// A launchd-activated socket service that performs read/write operations on macOS Reminders via EventKit.
+// It listens on the "Requests" activation socket.
+//
+// Commands:
+//   status    - report Reminders authorization (notDetermined/fullAccess/denied/restricted/unavailable)
+//   authorize - request full access; returns access status
+let daemon = true
+SWIFT
+cp "$swift" "$dir/fill.original"
+./edit --render-keys 15:90 'nnnQ_xs' "$swift" > "$out"
+cmp "$dir/fill.original" "$swift"
+./edit --render-keys 15:90 'nnnQQxs' "$swift" > "$out"
+cat > "$dir/fill.expected" <<'SWIFT'
+// Reminders helper daemon.
+//
+// A launchd-activated socket service that performs read/write
+// operations on macOS Reminders via EventKit. It listens on the
+// "Requests" activation socket.
+//
+// Commands:
+//   status    - report Reminders authorization (notDetermined/fullAccess/denied/restricted/unavailable)
+//   authorize - request full access; returns access status
+let daemon = true
+SWIFT
+cmp "$dir/fill.expected" "$swift"
+./edit --render-keys 15:90 'nnnnnQnnQxs' "$swift" > "$out"
+cmp "$dir/fill.expected" "$swift"
+
+# Preserve the exact indentation and prefixes of doc and block comments.
+printf 'func run() {\n\t/// alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi\n\t///\n\t/*\n\t * alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi\n\t */\n}\n' > "$swift"
+EDIT_TAB_WIDTH=4 ./edit --render-keys 15:90 'nQnnnQxs' "$swift" > "$out"
+printf 'func run() {\n\t/// alpha beta gamma delta epsilon zeta eta theta iota kappa\n\t/// lambda mu nu xi\n\t///\n\t/*\n\t * alpha beta gamma delta epsilon zeta eta theta iota kappa lambda\n\t * mu nu xi\n\t */\n}\n' | cmp - "$swift"
+
+printf 'let text = """\n    // exact   text\n    """\n' > "$swift"
+cp "$swift" "$dir/fill.original"
+./edit --render-keys 10:90 'nQxs' "$swift" > "$out"
+cmp "$dir/fill.original" "$swift"
+rm -f "$swift" "$dir/fill.original" "$dir/fill.expected"
+
 python3 ./tui_view.py 6:80 '<c-c>^r<m-q>' "$tmp" > "$out"
 grep -q 'read.only' "$out"
 

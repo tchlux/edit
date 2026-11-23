@@ -56,7 +56,28 @@ static void compare(grammar *initial, const char *path, const char *text,
   }
   assert(g.triple_quote == h.triple_quote && g.block_comment == h.block_comment);
   assert(g.markdown_fence == h.markdown_fence && g.string_interpolation == h.string_interpolation);
+  assert(g.swift_hashes == h.swift_hashes);
   free(slice); free(copy);
+}
+
+static void swift_token(grammar *g, const char *line, const char *token,
+                        const char *scope, int prose) {
+  grammar_span spans[64];
+  const char *at = strstr(line, token);
+  const char *color = NULL;
+  for (int i = 0; i < g->n_styles; i++)
+    if (!strcmp(g->styles[i].scope, scope)) color = g->styles[i].sgr;
+  assert(at && color);
+  size_t pos = (size_t)(at - line);
+  int n = grammar_highlight(g, "daemon.swift", line, strlen(line), spans, 64);
+  for (int i = 0; i < n; i++) {
+    if (spans[i].start > pos || spans[i].end <= pos) continue;
+    assert(spans[i].sgr && !strcmp(spans[i].sgr, color));
+    assert(!!(spans[i].attr & GRAMMAR_ATTR_SPELL) == prose);
+    return;
+  }
+  fprintf(stderr, "Missing Swift %s span for %s\n", scope, token);
+  abort();
 }
 
 int main(void) {
@@ -97,7 +118,7 @@ int main(void) {
 
   const char *patterns[] = {"a", "[ab]", "aa", "a*", "a?", "{a}", "a{.}", "{.}a", "[*]", "["};
   const char *texts[] = {"", "aaab", "*a*", "a\0b", "int main() { return 42; }", "// a comment", "# Heading", "'quoted'", "/* open", "```"};
-  const char *paths[] = {"test.c", "notes.md", "source.f90"};
+  const char *paths[] = {"test.c", "notes.md", "source.f90", "daemon.swift"};
   for (size_t p = 0; p < sizeof(patterns)/sizeof(patterns[0]); p++) {
     custom(&g, patterns[p]);
     for (size_t t = 0; t < sizeof(texts)/sizeof(texts[0]); t++)
@@ -118,6 +139,24 @@ int main(void) {
   n = grammar_highlight(&g, NULL, "aab!", 3, spans, 4);
   assert(n == 1 && spans[0].start == 0 && spans[0].end == 3);
   assert(spans[0].attr & GRAMMAR_ATTR_SPELL);
+
+  grammar_load_default(&g);
+  swift_token(&g, "@MainActor private func run() async throws -> Bool", "@MainActor", "decorator", 0);
+  swift_token(&g, "private func run() async throws -> Bool", "func", "keyword", 0);
+  swift_token(&g, "private func run() async throws -> Bool", "run", "function", 0);
+  swift_token(&g, "private func run() async throws -> Bool", "async", "keyword", 0);
+  swift_token(&g, "private func run() async throws -> Bool", "Bool", "type", 0);
+  swift_token(&g, "#if os(macOS) // platform", "#if", "preproc", 0);
+  swift_token(&g, "let offset = 0b1010_0001", "_0001", "number", 0);
+  swift_token(&g, "let path = #\"/tmp/\"quoted\"\"#", "quoted", "string", 1);
+  swift_token(&g, "let value = #\"hello \\#(name)\"#", "name", "stringtag", 0);
+  swift_token(&g, "/* outer /* inner", "inner", "comment", 1);
+  swift_token(&g, "*/ still outer", "still", "comment", 1);
+  swift_token(&g, "*/ let result = true", "let", "keyword", 0);
+  grammar_advance(&g, "daemon.swift", "##\"\"\"", 5, NULL);
+  swift_token(&g, "/* text with \"\"\"#", "text", "string", 1);
+  swift_token(&g, " still a string", "still", "string", 1);
+  swift_token(&g, " \"\"\"##; let result = true", "let", "keyword", 0);
   puts("Grammar slice integration tests passed.");
   return 0;
 }

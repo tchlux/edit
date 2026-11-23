@@ -147,7 +147,7 @@ typedef struct {
 } review_row;
 
 typedef struct { size_t pos, col; } column_point;
-typedef struct { size_t pos; char quote, fence, block, interpolation; } syntax_point;
+typedef struct { size_t pos, block, swift_hashes; char quote, fence, interpolation; } syntax_point;
 typedef struct { size_t start, next; bool full, newline; } wrap_point;
 
 struct buffer {
@@ -3354,11 +3354,13 @@ static syntax_point syntax_before(buffer * b, size_t end) {
     else hi = mid;
   }
   syntax_point state = lo ? b->syntax[lo - 1] : (syntax_point){0};
+  if (state.pos == end) return state;
   grammar lexical = {0};
   lexical.triple_quote = state.quote;
   lexical.markdown_fence = state.fence;
   lexical.block_comment = state.block;
   lexical.string_interpolation = state.interpolation;
+  lexical.swift_hashes = state.swift_hashes;
   output line = {0};
   while (state.pos < end) {
     size_t stop = next_line(b, state.pos);
@@ -3370,6 +3372,7 @@ static syntax_point syntax_before(buffer * b, size_t end) {
     state.fence = lexical.markdown_fence;
     state.block = lexical.block_comment;
     state.interpolation = lexical.string_interpolation;
+    state.swift_hashes = lexical.swift_hashes;
     state.pos = stop;
     if (b->n_syntax && stop <= b->syntax[b->n_syntax - 1].pos) continue;
     if (b->n_syntax == b->syntax_cap) {
@@ -3757,6 +3760,7 @@ static size_t render_buffer_line(edit_state * e, output * o, buffer * b, pane * 
       e->grammar.markdown_fence = state.fence;
       e->grammar.block_comment = state.block;
       e->grammar.string_interpolation = state.interpolation;
+      e->grammar.swift_hashes = state.swift_hashes;
     }
     b->render_spans = malloc((n ? n : 1) * sizeof(*b->render_spans));
     if (b->render_spans) {
@@ -5951,12 +5955,6 @@ static int cmd_redo(edit_state * e, int key) {
   return 0;
 }
 
-static bool blank_line(buffer * b, size_t start, size_t end) {
-  for (size_t i = start; i < end; i++)
-    if (buffer_at(b, i) != ' ' && buffer_at(b, i) != '\t') return false;
-  return true;
-}
-
 static bool markdown_heading(buffer * b, size_t start, size_t end) {
   const char * path = b->path ? b->path : "";
   if (! (path_suffix(path, ".md") || path_suffix(path, ".markdown")))
@@ -5968,83 +5966,115 @@ static bool markdown_heading(buffer * b, size_t start, size_t end) {
   return i < end && (buffer_at(b, i) == ' ' || buffer_at(b, i) == '\t');
 }
 
-static bool paragraph_break(buffer * b, size_t start, size_t end) {
-  return blank_line(b, start, end) || markdown_heading(b, start, end);
+typedef struct {
+  size_t start, text, end;
+  enum { FILL_BREAK, FILL_PLAIN, FILL_COMMENT } kind;
+} fill_line;
+
+static fill_line fill_line_at(buffer * b, size_t start) {
+  size_t end = line_end(b, start), text = start;
+  fill_line stop = {start, end, end, FILL_BREAK};
+  while (text < end && isspace((unsigned char) buffer_at(b, text))) text++;
+  if (text == end || markdown_heading(b, start, end)) return stop;
+  syntax_point syntax = syntax_before(b, start);
+  if (syntax.quote) return stop;
+
+  const char * path = b->path ? b->path : "";
+  bool hash = path_suffix(path, ".py") || path_suffix(path, ".pyw") ||
+    path_suffix(path, ".sh") || path_suffix(path, ".bash") || path_suffix(path, ".zsh");
+  bool bang = path_suffix(path, ".f90") || path_suffix(path, ".F90");
+  bool slash = !hash && !bang && !path_suffix(path, ".md") &&
+    !path_suffix(path, ".markdown") && !path_suffix(path, ".txt");
+  char c = buffer_at(b, text), next = text + 1 < end ? buffer_at(b, text + 1) : '\0';
+  size_t marker = text;
+  if (syntax.block) {
+    // Leave delimiters on their original lines, including nested Swift comments.
+    for (size_t i = text; i + 1 < end; i++) {
+      char a = buffer_at(b, i), z = buffer_at(b, i + 1);
+      if ((a == '*' && z == '/') || (a == '/' && z == '*')) return stop;
+    }
+    if (c == '*' && (next == '\0' || isspace((unsigned char) next))) marker++;
+  } else if (slash && c == '/' && next == '/') {
+    marker += 2;
+    if (marker < end && buffer_at(b, marker) == '!') marker++;
+    else while (marker < end && buffer_at(b, marker) == '/') marker++;
+  } else if (slash && c == '/' && next == '*') return stop;
+  else if ((hash && c == '#') || (bang && c == '!')) {
+    if (hash && start == 0 && next == '!') return stop;
+    do { marker++; } while (marker < end && buffer_at(b, marker) == c);
+  } else return (fill_line){start, text, end, FILL_PLAIN};
+
+  // A marker on its own separates paragraphs. Extra padding after it is preformatted.
+  if (marker > text && marker < end && isspace((unsigned char) buffer_at(b, marker))) marker++;
+  if (marker == end || isspace((unsigned char) buffer_at(b, marker))) return stop;
+  return (fill_line){start, marker, end, FILL_COMMENT};
 }
 
-static size_t paragraph_start(buffer * b, size_t pos) {
-  size_t start = line_start(b, pos);
-  while (start > 0) {
-    size_t prev = prev_line(b, start);
-    if (paragraph_break(b, prev, line_end(b, prev))) break;
-    start = prev;
-  }
-  return start;
-}
-
-static size_t paragraph_end(buffer * b, size_t pos) {
-  size_t len = buffer_len(b);
-  size_t start = line_start(b, pos);
-  while (start < len && ! paragraph_break(b, start, line_end(b, start))) {
-    size_t next = next_line(b, start);
-    if (next <= start) break;
-    start = next;
-  }
-  return start > 0 && buffer_at(b, start - 1) == '\n' ? start - 1 : start;
-}
-
-static int fill_indent(edit_state * e, output * o, buffer * b, size_t start) {
-  int cols = 0;
-  for (size_t i = start; i < buffer_len(b); i++) {
-    char c = buffer_at(b, i);
-    if (c != ' ' && c != '\t') break;
-    out_add(o, &c, 1);
-    cols += (int) ((c == '\t') ? tab_stop(e, (size_t) cols) : 1);
-  }
-  return cols;
+static bool same_fill(buffer * b, fill_line a, fill_line z) {
+  if (a.kind != z.kind) return false;
+  if (a.kind == FILL_PLAIN) return true;
+  size_t n = a.text - a.start;
+  if (n != z.text - z.start) return false;
+  for (size_t i = 0; i < n; i++)
+    if (buffer_at(b, a.start + i) != buffer_at(b, z.start + i)) return false;
+  return true;
 }
 
 static int cmd_fill_paragraph(edit_state * e, int key) {
   if (read_only_buffer(active_buffer(e))) return set_status(e, "read only"), 0;
   buffer * b = active_buffer(e);
   pane * p = active_pane(e);
-  size_t start = paragraph_start(b, p->cursor);
-  size_t end = paragraph_end(b, p->cursor);
+  fill_line first = fill_line_at(b, line_start(b, p->cursor)), last = first;
+  if (first.kind == FILL_BREAK) return set_status(e, "empty or formatted paragraph"), 0;
+  while (first.start > 0) {
+    fill_line prev = fill_line_at(b, prev_line(b, first.start));
+    if (!same_fill(b, first, prev)) break;
+    first = prev;
+  }
+  size_t len = buffer_len(b);
+  while (last.end < len) {
+    fill_line next = fill_line_at(b, next_line(b, last.end));
+    if (!same_fill(b, last, next)) break;
+    last = next;
+  }
+  size_t start = first.start, end = last.end, prefix = first.text - start;
+  size_t width = visual_col(e, b, start, first.text), col = width;
   output out = {0};
-  int indent = fill_indent(e, &out, b, start);
-  int col = indent;
   bool any = false;
 
-  for (size_t i = start; i < end;) {
-    while (i < end && isspace((unsigned char) buffer_at(b, i))) i++;
-    size_t word = i;
-    while (i < end && ! isspace((unsigned char) buffer_at(b, i))) i++;
-    size_t n = i - word;
-    if (n == 0) continue;
-    if (any && col + 1 + (int) n > FILL_COLUMN) {
-      out_s(&out, "\n");
-      col = fill_indent(e, &out, b, start);
-    } else if (any) {
-      out_s(&out, " ");
-      col++;
+  for (size_t i = first.text; i < end;) {
+    char c = buffer_at(b, i);
+    if (isspace((unsigned char) c)) {
+      i += 1 + ((c == '\n' && first.kind == FILL_COMMENT) ? prefix : 0);
+      continue;
     }
-    for (size_t j = 0; j < n; j++) {
-      char c = buffer_at(b, word + j);
-      out_add(&out, &c, 1);
+    size_t word = i, cols = 0, expected = out.len + any;
+    do {
+      i += utf8_len_at(b, i, end);
+      cols++;
+    } while (i < end && !isspace((unsigned char) buffer_at(b, i)));
+    bool wrap = any && col + 1 + cols > FILL_COLUMN;
+    if (any) out_s(&out, wrap ? "\n" : " ");
+    if (!any || wrap) {
+      for (size_t j = start; j < first.text; j++)
+        out_add(&out, &(char){buffer_at(b, j)}, 1);
+      col = width;
+      expected += prefix;
+    } else col++;
+    for (size_t j = word; j < i; j++) out_add(&out, &(char){buffer_at(b, j)}, 1);
+    if (out.len != expected + i - word) {
+      free(out.data);
+      return set_status(e, "cannot fill paragraph"), 0;
     }
-    col += (int) n;
+    col += cols;
     any = true;
   }
 
-  if (! any) {
-    free(out.data);
-    (void) key;
-    return set_status(e, "empty paragraph"), 0;
-  }
-
-  unsigned group = ++b->history_group;
-  if (edit_delete(e, start, end, group, true) == 0 &&
-      edit_insert(e, start, out.data, out.len, group, true) == 0) {
+  bool changed = out.len != end - start;
+  for (size_t i = 0; !changed && i < out.len; i++) changed = out.data[i] != buffer_at(b, start + i);
+  unsigned group = changed ? ++b->history_group : b->history_group;
+  if (!changed || (edit_delete(e, start, end, group, true) == 0 &&
+      edit_insert(e, start, out.data, out.len, group, true) == 0)) {
     p->cursor = start + out.len;
     p->preferred_col = SIZE_MAX;
     set_status(e, "fill paragraph");
@@ -7304,6 +7334,7 @@ static int spell_target(edit_state * e) {
   syntax_point state = syntax_before(b, start);
   g.triple_quote = state.quote; g.markdown_fence = state.fence;
   g.block_comment = state.block; g.string_interpolation = state.interpolation;
+  g.swift_hashes = state.swift_hashes;
   int count = grammar_highlight(&g, b->path, line, len, spans, len < INT_MAX ? (int)len : INT_MAX);
   bool found = false;
   for (size_t offset = 0; offset < len;) {

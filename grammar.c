@@ -836,9 +836,167 @@ static void _spell_string(const char * line, size_t start, size_t end,
   }
 }
 
+static size_t _swift_hash_end(const char * line, size_t len, size_t i) {
+  while (i < len && line[i] == '#') i++;
+  return i;
+}
+
+static size_t _swift_digits(const char * line, size_t len, size_t i, const char * digits) {
+  while (i < len && line[i] && strchr(digits, line[i])) i++;
+  return i;
+}
+
+static size_t _swift_number(const char * line, size_t len, size_t i) {
+  const char * decimal = "0123456789_", * digits = decimal;
+  char base = i + 1 < len && line[i] == '0' ? line[i + 1] : 0;
+  if (base == 'b') digits = "01_";
+  if (base == 'o') digits = "01234567_";
+  if (base == 'x') digits = "0123456789abcdefABCDEF_";
+  if (digits != decimal) i += 2;
+  i = _swift_digits(line, len, i, digits);
+  if (digits != decimal && base != 'x') return i;
+  if (i + 1 < len && line[i] == '.' && line[i + 1] && strchr(digits, line[i + 1]))
+    i = _swift_digits(line, len, i + 1, digits);
+  if (i < len && line[i] && strchr(base == 'x' ? "pP" : "eE", line[i])) {
+    size_t j = i + 1;
+    if (j < len && (line[j] == '+' || line[j] == '-')) j++;
+    if (j < len && isdigit((unsigned char) line[j])) i = _swift_digits(line, len, j, decimal);
+  }
+  return i;
+}
+
+// Scan through an ordinary or extended literal and retain multiline delimiters.
+static size_t _swift_literal(grammar * g, const char * line, size_t len,
+                             size_t i, char delimiter, size_t hashes, size_t quotes,
+                             const char ** sgrs, int * attrs) {
+  size_t prose = i;
+  for (; i < len; i++) {
+    if (line[i] == delimiter && (quotes == 1 || _triple_at(line, len, i, delimiter))) {
+      size_t close = i + quotes;
+      if (!hashes || _swift_hash_end(line, len, close) - close == hashes) {
+        if (delimiter == '"') _spell(attrs, prose, i, 1);
+        g->triple_quote = 0;
+        g->swift_hashes = 0;
+        return close + hashes;
+      }
+    }
+    if (line[i] != '\\' || i + 1 == len) continue;
+    size_t j = i + 1;
+    if (delimiter == '"' && hashes) {
+      j = _swift_hash_end(line, len, j);
+      if (j - i - 1 != hashes || j == len) continue;
+    }
+    if (delimiter == '"') {
+      _spell(attrs, prose, i, 1);
+      if (line[j] == '(') {
+        size_t depth = 1;
+        for (j++; j < len && depth;) {
+          if (line[j] == '"') j = _quote_end(line, len, j);
+          else {
+            if (line[j] == '(') depth++;
+            if (line[j] == ')') depth--;
+            j++;
+          }
+        }
+        if (sgrs) _paint(sgrs, len, i, j, _sgr(g, "stringtag"));
+      } else j++;
+      prose = j;
+    } else j++;
+    i = j - 1;
+  }
+  if (delimiter == '"') _spell(attrs, prose, len, 1);
+  return len;
+}
+
+static void _swift_scan(grammar * g, const char * line, size_t len,
+                        const char ** sgrs, int * attrs) {
+  const char * class_words = "actor class enum extension protocol struct typealias associatedtype";
+  const char * keywords =
+    "any as async await borrowing break case catch consuming continue convenience copy default "
+    "defer deinit didSet do dynamic each else fallthrough fileprivate final for func get guard if "
+    "import in indirect infix init inout internal is isolated lazy let macro mutating nonisolated "
+    "nonmutating open operator optional override package postfix precedencegroup prefix private "
+    "public repeat required rethrows return self set some static subscript super switch throw throws "
+    "try unowned var weak where while willSet yield";
+  const char * types =
+    "Any AnyObject Array Bool Character Dictionary Double Float Int Int8 Int16 Int32 Int64 "
+    "Never Optional Result Self Set String UInt UInt8 UInt16 UInt32 UInt64 Void";
+  const char * declaration = NULL;
+  for (size_t i = 0; i < len;) {
+    size_t start = i, mark = g->triple_quote ? i : _swift_hash_end(line, len, i);
+    char c = line[i], next = i + 1 < len ? line[i + 1] : 0;
+    char delimiter = mark < len ? line[mark] : 0;
+    const char * scope = NULL;
+    if (g->block_comment || (!g->triple_quote && c == '/' && next == '*')) {
+      if (!g->block_comment) g->block_comment = 1, i += 2;
+      size_t prose = i;
+      while (i + 1 < len && g->block_comment) {
+        if (line[i] == '/' && line[i + 1] == '*') g->block_comment++, i += 2;
+        else if (line[i] == '*' && line[i + 1] == '/') g->block_comment--, i += 2;
+        else i++;
+      }
+      if (g->block_comment) i = len;
+      _spell(attrs, prose, g->block_comment ? i : i - 2, 1);
+      scope = "comment";
+    } else if (g->triple_quote || delimiter == '"' || (mark > i && delimiter == '/')) {
+      size_t hashes = g->triple_quote ? g->swift_hashes : mark - i;
+      size_t quotes = 1;
+      if (g->triple_quote) {
+        delimiter = g->triple_quote;
+        quotes = delimiter == '"' ? 3 : 1;
+      } else {
+        if (delimiter == '"' && _triple_at(line, len, mark, delimiter)) quotes = 3;
+        i = mark + quotes;
+        size_t j = i;
+        while (j < len && isspace((unsigned char) line[j])) j++;
+        if (quotes == 3 || (delimiter == '/' && j == len)) {
+          g->triple_quote = delimiter;
+          g->swift_hashes = hashes;
+        }
+      }
+      i = _swift_literal(g, line, len, i, delimiter, hashes, quotes, sgrs, attrs);
+      scope = "string";
+    } else if (c == '/' && next == '/') {
+      _spell(attrs, i + 2, len, 1);
+      i = len;
+      scope = "comment";
+    } else if (c == '`') {
+      i = _quote_end(line, len, i);
+      scope = declaration;
+      declaration = NULL;
+    } else if (!sgrs) i++;
+    else if ((c == '#' || c == '@' || c == '$') && _word_char(next)) {
+      while (++i < len && _word_char(line[i])) {}
+      scope = c == '#' ? "preproc" : c == '@' ? "decorator" : "variable";
+    } else if (isdigit((unsigned char) c)) {
+      i = _swift_number(line, len, i);
+      scope = "number";
+    } else if (_word_start(c)) {
+      while (++i < len && _word_char(line[i])) {}
+      const char * word = line + start;
+      size_t n = i - start;
+      if (_word_in(class_words, word, n)) scope = "keyword", declaration = "class";
+      else if (_word_in("func macro", word, n)) scope = "keyword", declaration = "function";
+      else if (_word_in(keywords, word, n)) scope = "keyword", declaration = NULL;
+      else if (declaration) scope = declaration, declaration = NULL;
+      else if (_word_in(types, word, n)) scope = "type";
+      else if (_word_in("true false nil", word, n)) scope = "constant";
+      else if (_call_ahead(line, len, i)) scope = "call";
+    } else {
+      if (c && strchr("-+*/%=!<>|&^~?:.,;(){}[]\\", c)) scope = "operator";
+      i++;
+    }
+    if (sgrs && scope) _paint(sgrs, len, start, i, _sgr(g, scope));
+  }
+}
+
 // Advance the same lexical state for viewport checkpoints and prose spans.
 void grammar_advance(grammar * g, const char * path, const char * line,
                      size_t len, int * attrs) {
+  if (_suffix(path, ".swift")) {
+    _swift_scan(g, line, len, NULL, attrs);
+    return;
+  }
   if (_markdown_path(path) || path == NULL) {
     size_t lead = _lead(line, len);
     char fence = lead < len ? line[lead] : 0;
@@ -883,7 +1041,7 @@ void grammar_advance(grammar * g, const char * path, const char * line,
   base = base ? base + 1 : path;
   const char * ext = strrchr(base, '.');
   // Unrecognized extensions retain the editor's existing mixed code highlighting.
-  int generic = !ext || !_word_in("c h cpp cc hpp m mm js jsx ts tsx java go rs css swift py pyw sh bash zsh f90", ext + 1, strlen(ext + 1));
+  int generic = !ext || !_word_in("c h cpp cc hpp m mm js jsx ts tsx java go rs css py pyw sh bash zsh f90", ext + 1, strlen(ext + 1));
   int triple = python || generic;
   for (size_t i = 0; i < len;) {
     if (g->block_comment) {
@@ -935,7 +1093,10 @@ int grammar_highlight(grammar * g, const char * path, const char * line,
     return -1;
   }
 
-  if (g->is_default && _markdown_path(path))
+  int swift = g->is_default && _suffix(path, ".swift");
+  if (swift)
+    _swift_scan(g, line, len, sgrs, attrs);
+  else if (g->is_default && _markdown_path(path))
     _document_highlight(g, path, line, len, sgrs, attrs);
   else if (g->is_default && _fortran_path(path))
     _fortran_highlight(g, line, len, sgrs);
@@ -960,7 +1121,7 @@ int grammar_highlight(grammar * g, const char * path, const char * line,
     }
   }
 
-  if (g->is_default) grammar_advance(g, path, line, len, attrs);
+  if (g->is_default && !swift) grammar_advance(g, path, line, len, attrs);
 
   int n_spans = 0;
   for (size_t i = 0; i < len && n_spans < max_spans; i++) {

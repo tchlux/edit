@@ -48,8 +48,9 @@ typedef struct {
   int is_default;
   char triple_quote;
   char markdown_fence;
-  char block_comment;
+  size_t block_comment;
   char string_interpolation;
+  size_t swift_hashes;
 } grammar;
 
 typedef struct {

@@ -254,11 +254,14 @@ where the important thing is to see exactly what the editor would show.
 
 ## HIGHLIGHTING
 
-`edit` includes default highlighting for C, shell, Python-ish text, Markdown,
-and plain text. Code files color comments, strings, numbers, keywords, types,
-builtins, constants, preprocessor lines, decorators, variables, operators,
-shell command substitutions, Python triple-quoted strings, and f-string
-expressions.
+`edit` includes default highlighting for C, Swift, Fortran, shell, Python-ish
+text, Markdown, and plain text. Code files color comments, strings, numbers,
+keywords, types, builtins, constants, preprocessor lines, decorators, variables,
+operators, shell command substitutions, Python triple-quoted strings, and
+f-string expressions.
+
+Swift (`.swift`) highlights declarations, attributes, compiler directives,
+nested block comments, and ordinary, multiline, and raw strings.
 
 Markdown (`.md`, `.markdown`) and `.txt` files use Markdown highlighting by
 default, with document colors for headings, links, URLs,
@@ -354,6 +357,10 @@ strings, shell substitutions, and Fortran comments; it is not a full language
 parser. Batch rendering commands do not start a spell checker.
 
 ### Editing
+
+`M-q` fills a paragraph to column 70. In source comments it repeats the comment
+prefix and indentation. Marker-only lines separate paragraphs, and extra
+indentation after a comment marker preserves preformatted text such as tables.
 
 Literal tabs display at width 3 by default. Set `EDIT_TAB_WIDTH` to another
 positive integer to change that. Pressing `Tab` inserts spaces, using 2 spaces
