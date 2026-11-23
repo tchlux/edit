@@ -685,7 +685,7 @@ int main(void) {
         for (size_t width = 1; width <= 12; width += 11) {
           output actual = {0}, expected = {0};
           size_t pos = 2;
-          render_span_sgr(&e, &expected, REGION_SGR, 0);
+          render_span_sgr(&e, &expected, REGION_SGR, NULL, 0);
           for (size_t i = 0; i < width; i++) out_s(&expected, " ");
           render_base_sgr(&e, &expected);
           assert(render_buffer_line(&e, &actual, b, p, &pos, 8, width) == width);

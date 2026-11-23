@@ -6,6 +6,7 @@
 
 typedef struct buffer buffer;
 typedef struct edit_state edit_state;
+typedef struct { size_t start, end; double probability; } score_token;
 typedef struct {
   edit_state *editor;
   buffer *document;
@@ -24,4 +25,5 @@ void render(edit_state *e);
 
 int cmd_complete(edit_state *e, int key);
 void score_region(edit_stream source, size_t start, size_t end);
+void buffer_set_scores(buffer *b, score_token *scores, size_t count);
 #endif

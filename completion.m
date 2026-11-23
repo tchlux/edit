@@ -110,34 +110,53 @@ const char *light_url(void) {
   return "";
 }
 
-static void score_status(edit_state *e, NSData *data) {
+static double score_number(id value) {
+  return [value isKindOfClass:NSNumber.class] ? [value doubleValue] : NAN;
+}
+
+static void score_result(edit_stream source, NSData *data, size_t start, size_t end) {
+  edit_state *e = source.editor;
   NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
   NSArray *tokens = [reply isKindOfClass:NSDictionary.class] ? reply[@"tokens"] : nil;
   if (![tokens isKindOfClass:NSArray.class] || !tokens.count) {
     set_status(e, "score response has no tokens");
     return;
   }
+  score_token *scores = calloc(tokens.count, sizeof(*scores));
+  if (!scores) {
+    set_status(e, "could not store token scores");
+    return;
+  }
   double total = 0;
+  size_t n = 0, last = 0;
   unsigned long scored = 0;
-  for (NSDictionary *token in tokens) {
-    id value = [token isKindOfClass:NSDictionary.class] ? token[@"probability"] : nil;
-    if (value == NSNull.null) continue; // The first token can have no preceding context.
-    double prob = [value isKindOfClass:NSNumber.class] ? [value doubleValue] : NAN;
-    if (!(prob >= 0 && prob <= 1)) {
-      set_status(e, "invalid token probability in score response");
+  for (id item in tokens) {
+    NSDictionary *token = [item isKindOfClass:NSDictionary.class] ? item : nil;
+    double from = score_number(token[@"start_byte"]), to = score_number(token[@"end_byte"]);
+    id value = token[@"probability"];
+    double prob = value == NSNull.null ? -1 : score_number(value);
+    if (!(from >= last && from < to && to <= end - start && from == floor(from) && to == floor(to)) ||
+        (value != NSNull.null && !(prob >= 0 && prob <= 1))) {
+      free(scores);
+      set_status(e, "invalid token in score response");
       return;
     }
+    scores[n++] = (score_token){start + (size_t)from, start + (size_t)to, prob};
+    last = (size_t)to;
+    if (prob < 0) continue; // The first token can have no preceding context.
     total += prob ? log(prob) : -INFINITY;
     scored++;
   }
+  buffer_set_scores(source.document, scores, n);
   if (!scored) set_status(e, "no scorable tokens");
   else if (scored < tokens.count)
     set_status(e, "score %.2f%% (%lu of %lu tokens)", 100 * exp(total / scored), scored, (unsigned long)tokens.count);
   else set_status(e, "score %.2f%% (%lu token%s)", 100 * exp(total / scored), scored, scored == 1 ? "" : "s");
 }
 
-static void light_post(edit_stream source, const char *url, NSData *body, bool scoring) {
+static void light_post(edit_stream source, const char *url, NSData *body, size_t start, size_t end) {
   @autoreleasepool {
+    bool scoring = start < end;
     const char *operation = scoring ? "score" : "completion";
     CURL *http = curl_easy_init();
     CURLM *multi = curl_multi_init();
@@ -181,7 +200,7 @@ static void light_post(edit_stream source, const char *url, NSData *body, bool s
         if (rc != CURLM_OK) { result = curl_multi_strerror(rc); break; }
         if (transfer != CURLE_OK) { result = curl_easy_strerror(transfer); break; }
         if (code == 200) {
-          if (scoring) { score_status(source.editor, stream.output); result = NULL; }
+          if (scoring) { score_result(source, stream.output, start, end); result = NULL; }
           else result = stream.done ? "completion finished" : "completion stream interrupted";
           break;
         }
@@ -235,7 +254,7 @@ int cmd_complete(edit_state *e, int key) {
       @"messages": @[@{@"role": @"user", @"content": prompt}], @"stream": @YES,
       @"reasoning_effort": @"none"
     } options:0 error:nil];
-    light_post(source, light_url(), body, false);
+    light_post(source, light_url(), body, 0, 0);
   }
   return 0;
 }
@@ -267,6 +286,6 @@ void score_region(edit_stream source, size_t start, size_t end) {
     NSData *body = [NSJSONSerialization dataWithJSONObject:@{@"prefix": prefix, @"text": text} options:0 error:nil];
     set_status(source.editor, "scoring (any key cancels)");
     render(source.editor);
-    light_post(source, score_url.UTF8String, body, true);
+    light_post(source, score_url.UTF8String, body, start, end);
   }
 }

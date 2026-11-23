@@ -23,9 +23,9 @@ from tempfile import TemporaryDirectory
 #   timeout (float): seconds to wait
 #
 # Returns:
-#   (None): raises on timeout
+#   (bytes): last render, raises on timeout
 #
-def wait_for(fd: int, needle: bytes, timeout: float = 8) -> None:
+def wait_for(fd: int, needle: bytes, timeout: float = 8) -> bytes:
     seen = bytearray()
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -34,7 +34,7 @@ def wait_for(fd: int, needle: bytes, timeout: float = 8) -> None:
             if b"Could not connect" in seen or b"Couldn't connect" in seen:
                 raise ConnectionError("Edit could not connect to Light")
             if needle in seen:
-                return
+                return bytes(seen).rsplit(b"\x1b[?25l\x1b[H", 1)[-1]
     raise AssertionError(f"Missing {needle!r} in {seen[-2000:]!r}")
 
 
@@ -62,8 +62,16 @@ class Light(BaseHTTPRequestHandler):
             else:
                 self.send_response(200)
                 self.end_headers()
-                probabilities = [0.25, 1] if body["prefix"] else [None, 0.25]
-                self.wfile.write(json.dumps({"tokens": [{"probability": p} for p in probabilities]}).encode())
+                text = body["text"].encode()
+                split, probabilities = 1, [None, 0.25]
+                if body["text"] == "old":
+                    probabilities = [0.000004, 1]
+                elif body["prefix"]:
+                    split, probabilities = text.index("δ".encode()) + 1, [1, 0.25]
+                spans = [(0, split), (split, len(text))]
+                tokens = [{"start_byte": start, "end_byte": end, "probability": p}
+                          for (start, end), p in zip(spans, probabilities)]
+                self.wfile.write(json.dumps({"tokens": tokens}).encode())
             return
         assert self.path == "/v1/chat/completions"
         requests.append(body)
@@ -135,10 +143,14 @@ with TemporaryDirectory() as directory:
         else:
             # Score a backward selection using the entire prefix, then complete it.
             os.write(master, b"\x0e" * 40 + b"\x06\x06\x06\x00\x02\x02\x02\x1bxchat-score-region\r")
-            wait_for(master, b"score 50.00% (2 tokens)")
+            frame = wait_for(master, b"score 0.20% (2 tokens)")
+            assert b"48;2;113;58;38mo" in frame and b"48;2;39;36;34mld" in frame
+            assert b"token probability 0.0004%" in frame
+            os.write(master, b"\x06")
+            wait_for(master, b"token probability 100%")
             assert scores == [{"prefix": before, "text": "old"}] * 2
             assert not (root / "clip").exists()
-            os.write(master, b"\x1bxchat-completion\r")
+            os.write(master, b"\x02\x1bxchat-completion\r")
             wait_for(master, b"completion finished")
             os.write(master, b"\x18\x13")
             wait_for(master, b"saved")
@@ -175,15 +187,23 @@ with TemporaryDirectory() as directory:
 
             # Three display rows in the middle of one word-wrapped logical line.
             os.write(master, b"\x07\x03\x17\x03\x17\x1b>\x10\x10\x10\x1bxchat-score-region\r")
-            wait_for(master, b"score 50.00% (2 tokens)")
+            frame = wait_for(master, b"score 50.00% (2 tokens)")
+            assert b"48;2;59;41;31m" + "δ".encode() in frame
             content = path.read_text()
             assert scores[-1] == {"prefix": content[:content.index(wrapped[1])],
                                   "text": "".join(wrapped[1:4])}
+            os.write(master, b"\x1bxchat-clear-scores\r")
+            frame = wait_for(master, b"score highlights cleared")
+            assert b"48;2;59;41;31m" not in frame and b"token probability" not in frame
 
             # At the start of an unwrapped buffer only two rows exist in the range.
             os.write(master, b"\x07\x1b<\x03\x17\x1bxchat-score-region\r")
-            wait_for(master, b"score 25.00% (1 of 2 tokens)")
+            frame = wait_for(master, b"score 25.00% (1 of 2 tokens)")
+            assert b"token probability unavailable" in frame
             assert scores[-1] == {"prefix": "", "text": "".join(before.splitlines(keepends=True)[:2])}
+            os.write(master, b"\x03\x12\x06Z\x18\x13")
+            frame = wait_for(master, b"saved")
+            assert b"48;2;59;41;31m" not in frame and b"token probability" not in frame
         os.write(master, b"\x18\x03\x18\x03")
         wait_for(master, b"\x1b[?1049l")
         assert proc.wait(timeout=5) == 0

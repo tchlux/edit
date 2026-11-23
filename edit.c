@@ -86,6 +86,7 @@ void match(const char * regex, const char * string, int * start, int * end);
 #define SEARCH_SGR "48;2;68;68;68"
 #define SEARCH_CURRENT_SGR "48;2;98;98;98"
 #define REGION_SGR "7"
+#define SCORE_MARK_ATTR 16
 #define SEARCH_BLINK_MS 500
 #define STATUS_TIMEOUT_MS 3000
 #define META_REPEAT_MS 1000
@@ -199,6 +200,8 @@ struct buffer {
   bool render_highlighted;
   bool highlighting_off;
   bool spelling_off;
+  score_token * scores;
+  size_t n_scores;
   unsigned long revision;
   long long edited_ms;
   bool spelling_editing;
@@ -598,11 +601,19 @@ static void buffer_invalidate_render(buffer * b) {
   b->known_line_start = b->known_line_through = 0;
 }
 
+// Token offsets and probabilities belong to the text that was scored.
+void buffer_set_scores(buffer * b, score_token * scores, size_t count) {
+  free(b->scores);
+  b->scores = scores;
+  b->n_scores = count;
+}
+
 static void buffer_free(buffer * b) {
 #ifdef EDIT_COMPLETION
   if (b->chat) chat_close(b->chat);
 #endif
   buffer_invalidate_render(b);
+  free(b->scores);
   free(b->columns);
   free(b->syntax);
   free(b->wrapped);
@@ -803,6 +814,7 @@ static int buffer_insert(buffer * b, size_t pos, const char * s, size_t n) {
   buffer_move_gap(b, pos);
   if (buffer_gap(b, n) != 0) return -1;
   buffer_invalidate_render(b);
+  buffer_set_scores(b, NULL, 0);
   memcpy(b->data + b->gap_a, s, n);
   b->gap_a += n;
   b->dirty = true;
@@ -817,6 +829,7 @@ static void buffer_delete(buffer * b, size_t start, size_t end) {
   b->spelling_editing = true;
   b->spelling_start = b->spelling_end = start;
   buffer_invalidate_render(b);
+  buffer_set_scores(b, NULL, 0);
   size_t len = buffer_len(b);
   if (start > len) start = len;
   if (end > len) end = len;
@@ -3301,6 +3314,33 @@ static bool region_byte(pane * p, size_t pos) {
   return region_range(p, &start, &end) && pos >= start && pos < end;
 }
 
+// A character split across tokens takes the least likely scored part.
+static const score_token * score_at(buffer * b, size_t start, size_t end) {
+  size_t lo = 0, hi = b->n_scores;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (b->scores[mid].end <= start) lo = mid + 1;
+    else hi = mid;
+  }
+  const score_token * token = NULL;
+  for (; lo < b->n_scores && b->scores[lo].start < end; lo++) {
+    const score_token * part = &b->scores[lo];
+    if (!token || (part->probability >= 0 &&
+                   (token->probability < 0 || part->probability < token->probability))) token = part;
+  }
+  return token;
+}
+
+static const char * score_tint(buffer * b, size_t start, size_t end) {
+  const score_token * token = score_at(b, start, end);
+  if (!token || token->probability < 0) return NULL;
+  double p = token->probability;
+  // Narrower probability bands in the tail distinguish highly unexpected tokens.
+  return p < 0.000001 ? "48;2;135;48;45" : p < 0.0001 ? "48;2;113;58;38" :
+         p < 0.01 ? "48;2;91;50;33" : p < 0.1 ? "48;2;73;44;32" :
+         p < 0.5 ? "48;2;59;41;31" : "48;2;39;36;34";
+}
+
 static bool suggested_byte(buffer * b, size_t pos) {
   size_t visible = 0;
   if (! b->suggested) return false;
@@ -3676,13 +3716,15 @@ static void render_base_sgr(edit_state * e, output * o) {
 }
 
 static void render_span_sgr(edit_state * e, output * o, const char * sgr,
-                            int attr) {
+                            const char * tint, int attr) {
   if (e->raw) {
     out_f(o, "\x1b[0;%s", BASE_SGR);
     if (attr & GRAMMAR_ATTR_BOLD) out_s(o, ";1");
     if (attr & GRAMMAR_ATTR_ITALIC) out_s(o, ";3");
     if (attr & GRAMMAR_ATTR_UNDERLINE) out_s(o, ";4;58;2;235;85;85");
+    else if (attr & SCORE_MARK_ATTR) out_s(o, ";4");
     if (sgr != NULL) out_f(o, ";%s", sgr);
+    if (tint != NULL) out_f(o, ";%s", tint);
     out_s(o, "m");
     return;
   }
@@ -3697,11 +3739,15 @@ static void render_span_sgr(edit_state * e, output * o, const char * sgr,
     out_f(o, "%s3", sep);
     sep = ";";
   }
-  if (attr & GRAMMAR_ATTR_UNDERLINE) {
-    out_f(o, "%s4;58;2;235;85;85", sep);
+  if (attr & (GRAMMAR_ATTR_UNDERLINE | SCORE_MARK_ATTR)) {
+    out_f(o, "%s%s", sep, attr & GRAMMAR_ATTR_UNDERLINE ? "4;58;2;235;85;85" : "4");
     sep = ";";
   }
-  if (sgr != NULL) out_f(o, "%s%s", sep, sgr);
+  if (sgr != NULL) {
+    out_f(o, "%s%s", sep, sgr);
+    sep = ";";
+  }
+  if (tint != NULL) out_f(o, "%s%s", sep, tint);
   out_s(o, "m");
 }
 
@@ -3786,7 +3832,7 @@ static size_t render_buffer_line(edit_state * e, output * o, buffer * b, pane * 
     if (spans[mid].end <= row_start - start) span = mid + 1;
     else last_span = mid;
   }
-  const char * color = NULL;
+  const char * color = NULL, * tint = NULL;
   int attr = 0;
 
   if (search_sgrs) paint_search(e, line, n, start, search_sgrs);
@@ -3801,7 +3847,7 @@ static size_t render_buffer_line(edit_state * e, output * o, buffer * b, pane * 
     track_atom * deleted = deleted_at(b, start + i);
     if (deleted != NULL) {
       render_span_sgr(e, o, selected && selected->anchor == start + i ?
-                       DELETE_SGR ";48;2;76;66;35" : DELETE_SGR, 0);
+                       DELETE_SGR ";48;2;76;66;35" : DELETE_SGR, NULL, 0);
       size_t ghost_limit = p->wrap && limit > 0 ? limit - 1 : limit;
       for (size_t d = 0; d < deleted->len && shown < ghost_limit; d++, shown++)
         out_add(o, deleted->text + d, 1);
@@ -3819,8 +3865,10 @@ static size_t render_buffer_line(edit_state * e, output * o, buffer * b, pane * 
       continue;
     }
     const char * sgr = NULL;
+    const char * shade = search_sgrs && search_sgrs[i] ? NULL : score_tint(b, start + i, start + i + bytes);
+    bool marked = region_byte(p, start + i);
     int new_attr = 0;
-    if (region_byte(p, start + i)) sgr = REGION_SGR;
+    if (marked && !shade) sgr = REGION_SGR;
     else if (search_sgrs && search_sgrs[i] != NULL) sgr = search_sgrs[i];
 #ifdef EDIT_COMPLETION
     else if (chat_color) sgr = chat_color;
@@ -3881,15 +3929,17 @@ static size_t render_buffer_line(edit_state * e, output * o, buffer * b, pane * 
       }
       if (misspelled && i >= word_start && i < word_end) new_attr |= GRAMMAR_ATTR_UNDERLINE;
     }
-    if (sgr != color || new_attr != attr) {
+    if (marked && shade) new_attr |= SCORE_MARK_ATTR;
+    if (sgr != color || shade != tint || new_attr != attr) {
       if (e->raw) {
-        if (sgr != NULL || new_attr != 0) render_span_sgr(e, o, sgr, new_attr);
+        if (sgr || shade || new_attr) render_span_sgr(e, o, sgr, shade, new_attr);
         else render_base_sgr(e, o);
       } else {
-        if (color != NULL || attr != 0) render_base_sgr(e, o);
-        if (sgr != NULL || new_attr != 0) render_span_sgr(e, o, sgr, new_attr);
+        if (color || tint || attr) render_base_sgr(e, o);
+        if (sgr || shade || new_attr) render_span_sgr(e, o, sgr, shade, new_attr);
       }
       color = sgr;
+      tint = shade;
       attr = new_attr;
     }
 
@@ -3904,13 +3954,21 @@ static size_t render_buffer_line(edit_state * e, output * o, buffer * b, pane * 
     col += width;
     i += bytes;
   }
-  // Show a selected empty line across the pane, including its otherwise invisible newline.
-  if (n == 0 && start < buffer_len(b) && region_byte(p, start)) {
-    render_span_sgr(e, o, REGION_SGR, 0);
+  const char * newline_tint = i == n && shown < limit && end < read &&
+    (!p->wrap || end < row_end) ? score_tint(b, end, end + 1) : NULL;
+  if (newline_tint) {
+    // Give a scored newline one cell at the end of its display row.
+    render_span_sgr(e, o, NULL, newline_tint, region_byte(p, end) ? SCORE_MARK_ATTR : 0);
+    out_s(o, " ");
+    shown++;
+    tint = newline_tint;
+  } else if (n == 0 && start < buffer_len(b) && region_byte(p, start)) {
+    // Show a selected empty line across the pane.
+    render_span_sgr(e, o, REGION_SGR, NULL, 0);
     while (shown < limit) out_s(o, " "), shown++;
     color = REGION_SGR;
   }
-  if (color != NULL || attr != 0) render_base_sgr(e, o);
+  if (color || tint || attr) render_base_sgr(e, o);
   *pos = p->wrap ? row_end : read;
   free(search_sgrs);
   return shown;
@@ -4125,6 +4183,22 @@ static size_t prompt_footer_cursor_col(edit_state * e, int cols) {
 
 static void footer_line(edit_state * e, output * o, int cols) {
   const char * msg = e->footer[0] ? e->footer : e->status;
+  char scored_msg[sizeof(e->status) + 48];
+  buffer * b = active_buffer(e);
+  if (b->n_scores && !status_busy(e)) {
+    pane * p = active_pane(e);
+    size_t pos = p->cursor, len = buffer_len(b);
+    if (p->wrap && pos && p->wrap_end == pos) pos = utf8_prev_pos(b, pos);
+    const score_token * token = pos < len ? score_at(b, pos, pos + utf8_len_at(b, pos, len)) : NULL;
+    if (token) {
+      char detail[40];
+      if (token->probability < 0) snprintf(detail, sizeof(detail), "token probability unavailable");
+      else snprintf(detail, sizeof(detail), "token probability %.4g%%", 100 * token->probability);
+      if (strcmp(msg, DEFAULT_STATUS)) snprintf(scored_msg, sizeof(scored_msg), "%s  |  %s", msg, detail);
+      else snprintf(scored_msg, sizeof(scored_msg), "%s", detail);
+      msg = scored_msg;
+    }
+  }
   size_t used = 0;
   size_t limit = (size_t) cols;
   size_t hint = strlen(HELP_HINT);
@@ -6118,6 +6192,7 @@ static int buffer_replace_text(buffer * b, const char * text, size_t len) {
   b->cap = len + GAP_SIZE;
   b->gap_a = 0;
   b->gap_b = GAP_SIZE;
+  buffer_set_scores(b, NULL, 0);
   history_free_buffer(b);
   b->dirty = false;
   return 0;
@@ -7162,6 +7237,7 @@ static const char HELP_TEXT[] =
 #ifdef EDIT_COMPLETION
   "  M-x chat-completion               stream code completion (any key cancels)\n"
   "  M-x chat-score-region             score selection or three visible rows\n"
+  "  M-x chat-clear-scores             clear token probability highlights\n"
 #endif
   "  C-c x                             run shell command\n"
   "  C-c C-r                           toggle read only\n"
@@ -7639,6 +7715,13 @@ static int cmd_score_region(edit_state *e, int key) {
   return 0;
 }
 
+static int cmd_clear_scores(edit_state * e, int key) {
+  (void) key;
+  buffer_set_scores(active_buffer(e), NULL, 0);
+  set_status(e, "score highlights cleared");
+  return 0;
+}
+
 #include "chat_editor.inc"
 #endif
 
@@ -7690,6 +7773,7 @@ static binding bindings[] = {
 #ifdef EDIT_COMPLETION
   {{0,0}, 0, cmd_complete, "chat-completion"},
   {{0,0}, 0, cmd_score_region, "chat-score-region"},
+  {{0,0}, 0, cmd_clear_scores, "chat-clear-scores"},
   {{0,0}, 0, cmd_chat_annotate, "chat-annotate"},
   {{CHAT_OPEN,0}, 0, chat_command, "chat-open"},
   {{CHAT_NEW,0}, 0, chat_command, "chat-new"},

@@ -156,9 +156,11 @@ Inline completion and chat both use the server’s default model initially.
 Use `M-x chat-score-region` to score the selected text with Light. With no
 selection, Edit selects the display row at the cursor and the rows immediately
 above and below it, using the pane’s wrapping. Edit sends the full buffer
-prefix before the selection and the selected text to `/v1/score`. The
-minibuffer shows the geometric mean of the scored token probabilities as a
-percentage.
+prefix before the selection and the selected text to `/v1/score`. Lower token
+probabilities get stronger warm background colors. Move the cursor through the
+region to see each token's probability in the minibuffer. The initial message
+also shows the geometric mean. Use `M-x chat-clear-scores` to remove the
+highlights in the current buffer. Editing the buffer also clears its scores.
 
 Set `EDIT_COMPLETION_URL` to the full HTTP(S) chat completions endpoint. For a
 persistent default shared by terminal launches and Finder launches of Edit.app,
