@@ -21,3 +21,8 @@ Follow `/Users/thomaslux/Git/regex/regex/regex.c`:
   action that follows.
 - Use compact control flow and early returns for errors. Do not add broad edge
   case handling before the editor needs it.
+
+# source control
+
+Before finishing a change, commit it locally in both Git and `sc` with the same
+message. Verify both histories are clean. Push only when explicitly requested.
