@@ -865,6 +865,8 @@ static bool cell_same_text(cell *a, cell *b) {
     empty.enabled = NO;
     [_spellingMenu insertItem:empty atIndex:0];
     _spellingItems = 1;
+  } else {
+    [_spellingMenu insertItem:[NSMenuItem separatorItem] atIndex:_spellingItems++];
   }
   char add[48];
   int n = snprintf(add, sizeof(add), "\033[779;%u;0~", _spellingRequest);
@@ -1372,16 +1374,18 @@ static int ansi_self_test(void) {
   ansi_feed(menuView, ";7370696c6c696e67\a");
   if (![[context itemAtIndex:0].title isEqualToString:@"spelling"] ||
       ![[context itemAtIndex:1].title isEqualToString:@"spilling"] ||
-      ![[context itemAtIndex:2].title isEqualToString:@"Add word"] ||
-      ![context itemAtIndex:2].isEnabled ||
-      ![[context itemAtIndex:4].title isEqualToString:@"Create/Edit Comment"]) return 1;
+      ![context itemAtIndex:2].isSeparatorItem ||
+      ![[context itemAtIndex:3].title isEqualToString:@"Add word"] ||
+      ![context itemAtIndex:3].isEnabled ||
+      ![context itemAtIndex:4].isSeparatorItem ||
+      ![[context itemAtIndex:5].title isEqualToString:@"Create/Edit Comment"]) return 1;
   ansi_feed(menuView, "\033]777;spell;2;00;626164\a\033]777;spell;1;00;zz\a");
   if (![[context itemAtIndex:0].title isEqualToString:@"spelling"]) return 1;
   [menuView sendCommand:[context itemAtIndex:0]];
   got = read(p[0], buf, sizeof(buf));
   const char choice[] = "\033[779;1;1~";
   if (got != (ssize_t)strlen(choice) || memcmp(buf, choice, strlen(choice))) return 1;
-  [menuView sendCommand:[context itemAtIndex:2]];
+  [menuView sendCommand:[context itemAtIndex:3]];
   got = read(p[0], buf, sizeof(buf));
   const char add[] = "\033[779;1;0~";
   if (got != (ssize_t)strlen(add) || memcmp(buf, add, strlen(add))) return 1;
