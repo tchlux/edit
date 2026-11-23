@@ -82,7 +82,7 @@ Preferred customization goals:
   `~/Sync/bin/aspell/aspell-<system-name>`.
 - macOS modifiers: map Command to Super and improve terminal-level Meta
   behavior where the terminal actually sends Meta bytes.
-- `C-c C-c`: stream AI completion into the buffer at the cursor.
+- `M-x chat-completion`: stream AI completion into the buffer at the cursor.
 - AI completion: cancel on any user action.
 - AI completion: build prompts from nearby file context and the current file
   name.

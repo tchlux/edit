@@ -571,7 +571,7 @@ int chat_command(edit_state *e, int command) {
     if (!b) return 0;
     EditChat *c = state(b);
     if (command == CHAT_OPEN || command == CHAT_NEW)
-      return set_status(e, "chat: C-c C-c send · C-c p/n navigate · C-x C-s save"), 0;
+      return set_status(e, "chat: Enter sends · Shift+Enter newline · C-c p/n navigate · C-x C-s save"), 0;
     if (command == CHAT_PREV || command == CHAT_NEXT) {
       size_t pos = chat_point(e, b, SIZE_MAX), next = command == CHAT_NEXT ? chat_draft(b) : 0;
       for (NSNumber *offset in c.sections) {

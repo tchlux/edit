@@ -142,7 +142,7 @@ buffers auto-reload when the file changes on disk.
 
 ### Code completion
 
-Press `C-c C-c` (or `M-x insert-completion`) to stream code at the cursor.
+Use `M-x chat-completion` to stream code at the cursor.
 With a selection, the proposed rewrite appears immediately after the original.
 The cursor and selection stay in place. Any key stops generation and still
 performs its usual action. One undo removes the generated text, including a
@@ -168,11 +168,18 @@ complete, compile, and run a small C function against Light.
 
 ### Agent chat
 
-`M-x chat` opens a word-wrapped chat on the right and focuses it. Type after
-**You**. Enter adds a newline and `C-c C-c` sends the whole draft. The agent
+`M-x chat-open` opens a word-wrapped chat on the right and focuses it. Type after
+**You**. Enter sends the draft and Shift+Enter adds a newline. The agent
 uses the same Light endpoint as inline completion. Each new chat captures
 `~/.agents.md` as its system message. If the file is missing, Edit uses
 a short built-in prompt.
+
+From a source buffer, `M-x chat-annotate` starts a fresh chat and sends the
+cursor location and selected range. With no selection it asks the agent to
+annotate the innermost containing function. The prompt in `chat-annotate.inc`
+requests comment-only edits, including `WARNING:` lines before suspected bugs.
+In terminals that send identical bytes for Enter and Shift+Enter, use
+`C-q C-j` to insert a line feed in the draft.
 
 The pane shows the system prompt, messages, streamed thinking, tool names,
 arguments, and results in distinct colors. The agent can inspect open buffers,
@@ -183,14 +190,14 @@ while a response streams.
 
 | In the chat | Action |
 | --- | --- |
-| `C-c C-c` / `M-x chat-send` | Send the draft, or continue an interrupted turn with an empty draft |
+| `Enter` / `M-x chat-send` | Send the draft, or continue an interrupted turn with an empty draft |
 | `C-g` | Stop this session's active generation |
 | `C-c p` / `C-c n` | Jump to the previous or next transcript section |
 | `C-s` / `C-r`, `Esc <` / `Esc >` | Search the transcript, or jump to its beginning or end |
 | `M-x chat-new` | Start a separate session in a new buffer |
 | `M-x chat-clear` | Clear the current conversation and draft, retaining its original system prompt |
 | `C-x C-s` / `M-x chat-save-as` | Save to the buffer's numbered chat file, or choose a new path |
-| `C-c k` | Kill the chat buffer without saving |
+| `C-c k` / `M-x chat-kill` | Kill the chat buffer without saving |
 
 Open a saved chat with `C-x C-f` or `./edit path`. Its single file contains
 the system prompt, model, reasoning effort, tool definitions, messages,
@@ -219,6 +226,7 @@ to exercise Light against temporary source files.
 - `C-x C-s` saves the proposed document and comments to `file.edits`.
 - `C-c c` edits the comment under the cursor. Outside a comment, it creates one
   for the selection or current line and starts Suggested Changes if needed.
+  Pressing `C-g` in that first prompt cancels the new review and closes its pane.
   Clicking or typing in comment text on the right also opens the comment editor.
 - `C-c d` deletes the comment nearest the cursor.
 - `C-c ]` shows or hides the read-only Suggested Changes buffer on the right.

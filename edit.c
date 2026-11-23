@@ -70,6 +70,7 @@ void match(const char * regex, const char * string, int * start, int * end);
 #define KEY_MOUSE 1006
 #define KEY_SPELL_MENU 1007
 #define KEY_SPELL_PICK 1008
+#define KEY_SHIFT_ENTER 1009
 #define GAP_SIZE 4096
 #define STATUS_SIZE 160
 #define COMMAND_SIZE 1024
@@ -369,7 +370,7 @@ struct edit_state {
   char goto_line[STATUS_SIZE];
   size_t goto_len;
   size_t goto_pos;
-  bool comment_prompt;
+  bool comment_prompt, comment_started_review;
   bool review_expand_pending;
   bool mouse_down;
   int mouse_pane;
@@ -2830,6 +2831,8 @@ static key_event read_key_event(edit_state * e, int timeout_ms) {
       }
     } else if (seq[0] == '[' && n == 5 && memcmp(seq, "[200~", 5) == 0) ev.key = KEY_PASTE_START;
     else if (seq[0] == '[' && n == 5 && memcmp(seq, "[201~", 5) == 0) ev.key = KEY_PASTE_END;
+    else if ((n == 6 && !memcmp(seq, "[13;2u", 6)) ||
+             (n == 9 && !memcmp(seq, "[27;2;13~", 9))) ev.key = KEY_SHIFT_ENTER;
     else if (final == 'A') ev.key = KEY_UP;
     else if (final == 'B') ev.key = KEY_DOWN;
     else if (final == 'C') ev.key = KEY_RIGHT;
@@ -6170,6 +6173,7 @@ static bool begin_comment(edit_state * e, int source, int index, size_t pos) {
     e->comment_len = e->comment_pos = 0;
   }
   e->comment_source = source;
+  e->comment_started_review = false;
   e->comment_edit = index;
   e->comment_prompt = true;
   e->prompt_overflow = NULL;
@@ -6190,7 +6194,8 @@ static int cmd_comment(edit_state * e, int key) {
     else set_status(e, "place cursor on comment text");
     return 0;
   }
-  if (! b->suggested) cmd_suggested(e, 0);
+  bool starting = !b->suggested;
+  if (starting) cmd_suggested(e, 0);
   if (! b->suggested) return 0;
   int source = (int) (b - e->buffers);
   size_t start, end;
@@ -6205,6 +6210,7 @@ static int cmd_comment(edit_state * e, int key) {
   e->comment_start = selection ? start : line_start(b, p->cursor);
   e->comment_end = selection ? end : line_end(b, p->cursor);
   begin_comment(e, source, -1, 0);
+  e->comment_started_review = starting;
   return 0;
 }
 
@@ -6608,28 +6614,8 @@ static int cmd_find_file(edit_state * e, int key) {
   return 0;
 }
 
-static int kill_buffer(edit_state * e, bool save) {
-  int dead = active_pane(e)->buffer;
-  buffer * b = active_buffer(e);
-  if (b->kind == BUFFER_LIST) return set_status(e, "read only"), 0;
-  if (b->kind == BUFFER_REVIEW && b->review_source >= 0)
-    e->buffers[b->review_source].comments_visible = false;
-  if (b->kind == BUFFER_SCRATCH) {
-    buffer_free(b);
-    buffer_scratch(b);
-    active_pane(e)->cursor = 0;
-    active_pane(e)->top = 0;
-    set_status(e, "scratch");
-    return 0;
-  }
-  if (save && save_current_file(e) != 0) {
-    if (b->chat) set_status(e, "save failed; C-c k discards chat");
-    return 0;
-  }
-
-  int next = previous_real_buffer(e, dead);
-  if (next < 0 || next == dead) next = ensure_scratch(e);
-  if (next < 0) return set_status(e, "scratch failed"), 0;
+// Remove the buffer slot and remap references to the surviving buffers.
+static void remove_buffer(edit_state *e, int dead, int next) {
   for (int i = 0; i < e->n_panes; i++) {
     if (e->panes[i].buffer == dead) {
       e->panes[i].buffer = next;
@@ -6653,8 +6639,33 @@ static int kill_buffer(edit_state * e, bool save) {
     if (e->panes[i].help_return_buffer > dead) e->panes[i].help_return_buffer--;
     if (e->panes[i].buffer > dead) e->panes[i].buffer--;
   }
-  set_status(e, "killed");
   refresh_buffer_list(e);
+}
+
+static int kill_buffer(edit_state * e, bool save) {
+  int dead = active_pane(e)->buffer;
+  buffer * b = active_buffer(e);
+  if (b->kind == BUFFER_LIST) return set_status(e, "read only"), 0;
+  if (b->kind == BUFFER_REVIEW && b->review_source >= 0)
+    e->buffers[b->review_source].comments_visible = false;
+  if (b->kind == BUFFER_SCRATCH) {
+    buffer_free(b);
+    buffer_scratch(b);
+    active_pane(e)->cursor = 0;
+    active_pane(e)->top = 0;
+    set_status(e, "scratch");
+    return 0;
+  }
+  if (save && save_current_file(e) != 0) {
+    if (b->chat) set_status(e, "save failed; C-c k discards chat");
+    return 0;
+  }
+
+  int next = previous_real_buffer(e, dead);
+  if (next < 0 || next == dead) next = ensure_scratch(e);
+  if (next < 0) return set_status(e, "scratch failed"), 0;
+  remove_buffer(e, dead, next);
+  set_status(e, "killed");
   return 0;
 }
 
@@ -6937,6 +6948,20 @@ static int cmd_cancel(edit_state * e, int key) {
     (void) key;
     return 0;
   }
+  if (e->comment_prompt && e->comment_started_review) {
+    buffer *source = &e->buffers[e->comment_source];
+    if (!source->dirty && !source->n_comments) {
+      review_clear(source);
+      e->review_expand_pending = false;
+      sync_review(e);
+      for (int i = 0; i < e->n_buffers; i++) {
+        if (e->buffers[i].kind == BUFFER_REVIEW && e->buffers[i].review_source == e->comment_source) {
+          remove_buffer(e, i, e->comment_source);
+          break;
+        }
+      }
+    }
+  }
   bool find = e->find_prompt;
   e->prefix = 0;
   e->search_prompt = false;
@@ -7135,7 +7160,7 @@ static const char HELP_TEXT[] =
   "  C-/, C-_, C-x u                   undo\n"
   "  C-x r                             redo\n"
 #ifdef EDIT_COMPLETION
-  "  C-c C-c                           stream code completion (any key cancels)\n"
+  "  M-x chat-completion               stream code completion (any key cancels)\n"
 #endif
   "  C-c x                             run shell command\n"
   "  C-c C-r                           toggle read only\n"
@@ -7174,9 +7199,10 @@ static const char HELP_TEXT[] =
   "  M-x (or Esc x)                    run a command by name\n"
   "  Tab / Tab Tab                     complete / list matching commands\n"
 #ifdef EDIT_COMPLETION
-  "  chat / chat-new                   open a right-hand chat / start another\n"
+  "  chat-open / chat-new              open a right-hand chat / start another\n"
   "  chat-clear / chat-save-as         clear context / save at a chosen path\n"
-  "  C-c C-c / C-g                     send draft / stop chat generation\n"
+  "  chat-annotate                     annotate selection or containing function in a fresh chat\n"
+  "  Enter / Shift+Enter / C-g         send draft / insert newline / stop chat generation\n"
   "  C-c p / C-c n                     previous / next chat section\n"
   "  C-c k                             kill chat without saving\n"
 #endif
@@ -7557,8 +7583,8 @@ static int cmd_execute_extended_command(edit_state * e, int key) {
 // Stream one undoable edit while leaving the next input event for normal dispatch.
 bool edit_stream_open(edit_state *e, edit_stream *s) {
   buffer *b = active_buffer(e);
-  if (read_only_buffer(b) || (b->kind != BUFFER_FILE && b->kind != BUFFER_SCRATCH)) {
-    set_status(e, "read only");
+  if (b->chat || read_only_buffer(b) || (b->kind != BUFFER_FILE && b->kind != BUFFER_SCRATCH)) {
+    set_status(e, "select an editable source buffer");
     return false;
   }
   pane *p = active_pane(e);
@@ -7632,15 +7658,16 @@ static binding bindings[] = {
   {{KEY_CTRL('s'), 0}, 1, cmd_search, "search"},
   {{KEY_CTRL('_'), 0}, 1, cmd_undo, "undo"},
 #ifdef EDIT_COMPLETION
-  {{KEY_CTRL('c'), KEY_CTRL('c')}, 2, cmd_complete_or_chat, "insert-completion"},
-  {{CHAT_OPEN,0}, 0, chat_command, "chat"},
+  {{0,0}, 0, cmd_complete, "chat-completion"},
+  {{0,0}, 0, cmd_chat_annotate, "chat-annotate"},
+  {{CHAT_OPEN,0}, 0, chat_command, "chat-open"},
   {{CHAT_NEW,0}, 0, chat_command, "chat-new"},
   {{CHAT_CLEAR,0}, 0, chat_command, "chat-clear"},
   {{0,0}, 0, chat_save_as_cmd, "chat-save-as"},
   {{CHAT_SEND,0}, 0, chat_command, "chat-send"},
   {{KEY_CTRL('c'),'p'}, 2, chat_command, "chat-previous"},
   {{KEY_CTRL('c'),'n'}, 2, chat_command, "chat-next"},
-  {{KEY_CTRL('c'),'k'}, 2, cmd_kill_chat, "kill-chat"},
+  {{KEY_CTRL('c'),'k'}, 2, cmd_kill_chat, "chat-kill"},
 #endif
   {{KEY_CTRL('c'), 'e'}, 2, cmd_suggested, "suggested"},
   {{KEY_CTRL('c'), 'c'}, 2, cmd_comment, "comment"},
@@ -7884,6 +7911,8 @@ static int replace_dispatch(edit_state * e, int key) {
 static int dispatch_key(edit_state * e, int key) {
   if (e->spell.choosing && !e->spell.native) return spell_choice_key(e, key);
   sync_review(e);
+  bool shifted_enter = key == KEY_SHIFT_ENTER;
+  if (shifted_enter) key = KEY_ENTER;
   int keys[2] = {key, 0};
   int n_keys = 1;
   prompt_slot s;
@@ -7915,6 +7944,10 @@ static int dispatch_key(edit_state * e, int key) {
   if (e->comment_prompt) return action_other(e), comment_dispatch(e, key);
   if (e->replace_phase) return action_other(e), replace_dispatch(e, key);
   if (e->search_prompt) return action_other(e), search_dispatch(e, key);
+#ifdef EDIT_COMPLETION
+  if (!e->prefix && key == KEY_ENTER && !shifted_enter && active_buffer(e)->chat)
+    return action_other(e), chat_command(e, CHAT_SEND);
+#endif
 
   if (e->prefix == 0 && active_buffer(e)->kind == BUFFER_REVIEW &&
       ((key >= 32 && key < 256) || key == KEY_BACKSPACE || key == KEY_CTRL('d') ||

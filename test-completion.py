@@ -100,7 +100,7 @@ with TemporaryDirectory() as directory:
         wait_for(master, b"C-h help")
         if live:
             # Move before the semicolon and request a real completion.
-            os.write(master, b"\x06" * path.read_bytes().index(b";") + b"\x03\x03")
+            os.write(master, b"\x06" * path.read_bytes().index(b";") + b"\x1bxchat-completion\r")
             wait_for(master, b"completion finished", 220)
             os.write(master, b"\x18\x13")
             wait_for(master, b"saved")
@@ -115,7 +115,7 @@ with TemporaryDirectory() as directory:
             print(result.rstrip())
         else:
             # Select backwards so point and the insertion end differ.
-            os.write(master, b"\x0e" * 40 + b"\x06\x06\x06\x00\x02\x02\x02\x03\x03")
+            os.write(master, b"\x0e" * 40 + b"\x06\x06\x06\x00\x02\x02\x02\x1bxchat-completion\r")
             wait_for(master, b"completion finished")
             os.write(master, b"\x18\x13")
             wait_for(master, b"saved")
@@ -132,20 +132,20 @@ with TemporaryDirectory() as directory:
             assert path.read_text() == before + "old!\n" + after
 
             # Type while the next stream is open. The keystroke must survive cancellation.
-            os.write(master, b"\x07\x01\x03\x03")
+            os.write(master, b"\x07\x01\x1bxchat-completion\r")
             wait_for(master, "α".encode())
             os.write(master, b"Z\x18\x13")
             wait_for(master, b"saved")
             release.set()
             assert path.read_text() == before + "Z αold!\n" + after
-            os.write(master, b"\x03\x03")
+            os.write(master, b"\x1bxchat-completion\r")
             wait_for(master, b"completion stream interrupted")
 
             # Cancel a cold request via the named command, then check the read-only guard.
-            os.write(master, b"\x1bxinsert-completion\r")
+            os.write(master, b"\x1bxchat-completion\r")
             wait_for(master, b"retrying in 1s")
-            os.write(master, b"\x07\x03\x12\x03\x03")
-            wait_for(master, b"read only")
+            os.write(master, b"\x07\x03\x12\x1bxchat-completion\r")
+            wait_for(master, b"select an editable source buffer")
             assert len(requests) == 5
         os.write(master, b"\x18\x03\x18\x03")
         wait_for(master, b"\x1b[?1049l")

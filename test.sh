@@ -1815,7 +1815,7 @@ grep -F -q "$(printf '\033[0;38;2;224;224;224;48;2;32;32;32;7mm\033[0;38;2;224;2
 
 printf 'abc\n' > "$tmp"
 ./edit --render-keys 64:80 h "$tmp" > "$out"
-grep -q 'C-c.C-c.*stream.code.completion' "$out"
+grep -q 'M-x.chat-completion.*stream.code.completion' "$out"
 grep -q '\*help\*' "$out"
 grep -q 'C-c.x' "$out"
 grep -q 'C-x.C-f' "$out"
@@ -2733,7 +2733,12 @@ int main(int argc, char **argv) {
   click.mouse_row = 6; click.mouse_col = 0;
   mouse_click(&e, &click);
   assert(e.comment_pos > 3900 && e.comment_pos < 4000);
-  cmd_cancel(&e, 0);
+  dispatch(&e, KEY_CTRL('g'));
+  assert(!e.comment_prompt && !e.buffers[0].suggested && e.n_panes == 1 && e.n_buffers == 1);
+  cmd_suggested(&e, 0);
+  cmd_comment(&e, 0);
+  dispatch(&e, KEY_CTRL('g'));
+  assert(e.buffers[0].suggested && e.n_panes == 2);
   cmd_comment(&e, 0);
   strcpy(e.comment, "old"); e.comment_len = e.comment_pos = 3;
   comment_submit(&e);

@@ -748,6 +748,8 @@ static bool cell_same_text(cell *a, cell *b) {
     return [self sendBytes:&ctrl length:1];
   }
   _ignoreScrollUntil = 0;
+  if ((event.keyCode == 36 || event.keyCode == 76) && (flags & NSEventModifierFlagShift))
+    return [self sendKey:"\033[13;2u"];
   if (event.keyCode == 53) return [self sendKey:"\x1b"];
   if (event.keyCode == 123) return [self sendKey:"\x1b[D"];
   if (event.keyCode == 124) return [self sendKey:"\x1b[C"];
@@ -1417,11 +1419,14 @@ static int ansi_self_test(void) {
       characters:keyChars[i] charactersIgnoringModifiers:keyChars[i] isARepeat:NO keyCode:0];
     [shortcutView keyDown:event];
   }
+  [shortcutView keyDown:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+    modifierFlags:NSEventModifierFlagShift timestamp:0 windowNumber:0 context:nil
+    characters:@"\r" charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36]];
   close(p[1]);
   shortcutView.fd = -1;
   got = read(p[0], buf, sizeof(buf));
   close(p[0]);
-  const char shortcuts[] = "\027\033w\033[200~PASTE\033[201~\030\020\033U\030+\030_\030)\037\024\030\003";
+  const char shortcuts[] = "\027\033w\033[200~PASTE\033[201~\030\020\033U\030+\030_\030)\037\024\030\003\033[13;2u";
   if (got != (ssize_t)strlen(shortcuts) || memcmp(buf, shortcuts, strlen(shortcuts)) != 0) {
     fprintf(stderr, "shortcut bytes failed got=%zd expected=%zu\n", got, strlen(shortcuts));
     for (ssize_t i = 0; i < got; i++) fprintf(stderr, "%02x%s", (unsigned char)buf[i], i + 1 == got ? "\n" : " ");

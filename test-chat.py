@@ -2,6 +2,7 @@
 import json
 import os
 import pty
+import re
 import select
 import signal
 import subprocess
@@ -52,7 +53,14 @@ class Fixture(BaseHTTPRequestHandler):
             self.wfile.write(b"data: " + json.dumps({"choices": [{"delta": delta}]}).encode() + b"\n\n")
             hold.wait(15)
             return
-        if len(sent) == 1:
+        if body["messages"][-1]["role"] == "user" and body["messages"][-1]["content"].startswith("Annotate "):
+            original = "    return x / y;"
+            args = {"name": "ratio.c", "old_text": original,
+                    "new_text": "    // WARNING: A zero divisor causes undefined behavior.\n" + original}
+            events.append({"tool_calls": [{"index": 0, "id": "annotate", "type": "function",
+                                           "function": {"name": "edit_buffer", "arguments": json.dumps(args)}}]})
+            reason = "tool_calls"
+        elif len(sent) == 1:
             events.append({"reasoning_content": "Reading the open document."})
             calls = [("list_buffers", {}), ("read_buffer", {"name": source}),
                      ("edit_buffer", {"name": source, "old_text": "old", "new_text": "new"}),
@@ -131,14 +139,16 @@ with tempfile.TemporaryDirectory() as directory:
     proc, fd = launch(doc)
     try:
         wait(b"C-h help")
-        os.write(fd, b"\x06\x1bxchat\r")
-        frame = wait(b"C-c C-c send")
+        os.write(fd, b"\x06\x1bxchat-open\r")
+        frame = wait(b"Enter sends")
         assert b"example.c" in frame and b"System" in frame and b"chat-" in frame
         prompt = b"Use list_buffers then read_buffer on example.c. Reply with the buffer contents."
         if live:
             prompt = (b"Use editor tools to read example.c, replace old with new, create created.c with text hello, "
                       b"and consult edit_help for the save shortcut. Reply when done.")
-        os.write(fd, prompt + b"\x03\x03")
+        if not live:
+            os.write(fd, b"First line.\x03\x03\x1b[13;2u")
+        os.write(fd, prompt + b"\r")
         if not live:
             wait(b"Reading the open document.")
             os.write(fd, b"\x03p")
@@ -170,7 +180,7 @@ with tempfile.TemporaryDirectory() as directory:
             assert (root / "created.c").read_text().strip() == "hello", (root / "created.c").read_bytes()
         else:
             history = sent[1]["messages"]
-            assert history[0]["content"] == system and history[1]["content"] == prompt.decode()
+            assert history[0]["content"] == system and history[1]["content"] == "First line.\n" + prompt.decode()
             assert history[2]["reasoning_content"] == "Reading the open document."
             assert len(history[2]["tool_calls"]) == 5
             assert "cursor 1" in history[3]["content"] and history[4]["content"] == "old\n", history
@@ -192,7 +202,7 @@ with tempfile.TemporaryDirectory() as directory:
             (root / ".agents.md").write_text("different prompt")
             proc, fd = launch(archive)
             wait(b"C-h help")
-            os.write(fd, b"!\x03\x03")
+            os.write(fd, b"!\r")
             wait(b"chat running")
             deadline = time.monotonic() + 10
             while len(sent) < 3 and time.monotonic() < deadline:
@@ -209,12 +219,12 @@ with tempfile.TemporaryDirectory() as directory:
             cleared = json.loads(archive.read_bytes().split(b"\n",1)[1])
             assert cleared["messages"] == saved["messages"][:1]
             os.write(fd, b"\x1bxchat-new\r")
-            wait(b"C-c C-c send")
+            wait(b"Enter sends")
             os.write(fd, b"\x18\x13")
             wait(b"saved")
             files = sorted(root.glob("*.editchat"))
             assert len(files) == 2
-            os.write(fd, b"interrupt me\x03\x03")
+            os.write(fd, b"interrupt me\r")
             wait(b"retrying")
             wait(b"Still thinking.")
             os.write(fd, b"\x18\x13")
@@ -239,7 +249,7 @@ with tempfile.TemporaryDirectory() as directory:
             restored = json.loads(files[-1].read_bytes().split(b"\n",1)[1])
             assert restored["draft"] == "unsent draft" and restored["messages"][-1]["partial"] == "Canceled."
             assert len(sent) == count and not (root / "never.c").exists()
-            os.write(fd, b"\x03\x03")
+            os.write(fd, b"\r")
             wait(b"chat finished")
             replay = sent[-1]["messages"]
             assert replay[-2]["reasoning_content"] == "Still thinking." and "never.c" in replay[-2]["content"]
@@ -256,6 +266,38 @@ with tempfile.TemporaryDirectory() as directory:
             os.write(fd, b"\x18\x02")
             assert b"chat-3.editchat" not in wait(b"*buffers*")
             assert occupied.read_text() == "another window's chat"
+        # Exercise both scopes through M-x from a live source pane.
+        source = root / "ratio.c"
+        original = "int ratio(int x, int y) {\n    return x / y;\n}\nint untouched(void) { return 42; }\n"
+        for selected in (False, True):
+            proc.kill()
+            proc.wait()
+            os.close(fd)
+            source.write_text(original)
+            proc, fd = launch(source)
+            wait(b"C-h help")
+            os.write(fd, b"\x0e\x01" + (b"\x05\x00\x01" if selected else b"") + b"\x1bxchat-annotate\r")
+            wait(b"chat finished", 210 if live else 10)
+            if not live:
+                messages = sent[-2]["messages"]
+                assert [m["role"] for m in messages] == ["system", "user"]
+                instruction = messages[1]["content"]
+                start = original.index("    return")
+                end = original.index(";", start) + 1
+                scope = f"selected bytes [{start}, {end})" if selected else "innermost function containing the cursor"
+                assert str(source) in instruction and f"Cursor: byte {start} (line 2, column 1)" in instruction
+                assert scope in instruction and "WARNING:" in instruction
+            os.write(fd, b"\x18o\x18\x13")
+            wait(b"saved")
+            annotated = source.read_text()
+            assert "WARNING:" in annotated and annotated.endswith("int untouched(void) { return 42; }\n"), annotated
+            # This fixture has no strings or pre-existing comments, so compare every code line directly.
+            code = re.sub(r"/\*.*?\*/|//[^\n]*", "", annotated, flags=re.S)
+            assert [line.rstrip() for line in code.splitlines() if line.strip()] == original.splitlines(), annotated
+            warning = annotated.index("WARNING:")
+            assert warning < annotated.index("return x / y;"), annotated
+            if selected:
+                assert annotated.startswith(original.splitlines(True)[0]), annotated
     finally:
         release.set()
         hold.set()

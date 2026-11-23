@@ -212,8 +212,31 @@ buffer *chat_active(edit_state *e, bool writing) {
   set_status(e, "select a chat buffer first");
   return NULL;
 }
-static int cmd_complete_or_chat(edit_state *e, int key) {
-  return active_buffer(e)->chat ? chat_command(e, CHAT_SEND) : cmd_complete(e, key);
+#include "chat-annotate.inc"
+
+static int cmd_chat_annotate(edit_state *e, int key) {
+  (void)key;
+  pane *p = active_pane(e);
+  buffer *source = active_buffer(e);
+  if (source->chat || read_only_buffer(source) ||
+      (source->kind != BUFFER_FILE && source->kind != BUFFER_SCRATCH))
+    return set_status(e, "select an editable source buffer"), 0;
+
+  // Capture point and region before opening the new chat pane.
+  size_t start, end, line, column;
+  pos_line_col(source, p->cursor, &line, &column);
+  char scope[128] = "innermost function containing the cursor";
+  if (region_range(p, &start, &end))
+    snprintf(scope, sizeof(scope), "selected bytes [%zu, %zu), end exclusive", start, end);
+  char prompt[sizeof(chat_annotate_prompt) + PATH_SIZE + 256];
+  int len = snprintf(prompt, sizeof(prompt), "%s\nBuffer: %s\nCursor: byte %zu (line %zu, column %zu)\nScope: %s",
+                     chat_annotate_prompt, source->path, p->cursor, line, column, scope);
+  if (len < 0 || (size_t)len >= sizeof(prompt)) return set_status(e, "annotation prompt too long"), 0;
+  buffer *chat = chat_target(e, true);
+  if (!chat) return 0;
+  if (buffer_insert(chat, buffer_len(chat), prompt, (size_t)len))
+    return set_status(e, "cannot insert annotation prompt"), 0;
+  return chat_command(e, CHAT_SEND);
 }
 static int chat_decode(buffer *b) {
   size_t head = strlen(CHAT_MAGIC), len = buffer_len(b);
