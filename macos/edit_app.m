@@ -25,9 +25,9 @@
 #define TERM_ROWS 30
 #define TERM_COLS 100
 #define SCROLL_MAX_KEYS 48
-#define CSI_MAX 64
+#define CSI_MAX 128  // Fits base colors, spelling underline, and a custom grammar style.
 
-enum { AnsiNormal, AnsiEsc, AnsiCsi, AnsiOsc, AnsiOscEsc };
+enum { AnsiNormal, AnsiEsc, AnsiCsi, AnsiCsiDiscard, AnsiOsc, AnsiOscEsc };
 
 typedef struct {
   unichar ch;
@@ -600,17 +600,21 @@ static bool cell_same_text(cell *a, cell *b) {
       } else _ansiState = AnsiNormal;
       continue;
     }
-    if (_ansiState == AnsiCsi) {
-      [_csi appendFormat:@"%c", b];
-      if (_csi.length > CSI_MAX) {
-        [_csi setString:@""];
-        _ansiState = AnsiNormal;
-        continue;
+    if (_ansiState == AnsiCsi || _ansiState == AnsiCsiDiscard) {
+      bool final = b >= 0x40 && b <= 0x7e;
+      if (_ansiState == AnsiCsi && b != 0x1b) {
+        if (_csi.length < CSI_MAX) {
+          [_csi appendFormat:@"%c", b];
+          if (final) [self handleCsi:_csi];
+        } else {
+          // Consume the rest of an oversized control sequence without drawing it.
+          [_csi setString:@""];
+          _ansiState = AnsiCsiDiscard;
+        }
       }
-      if (b >= 0x40 && b <= 0x7e) {
-        [self handleCsi:_csi];
+      if (final || b == 0x1b) {
         [_csi setString:@""];
-        _ansiState = AnsiNormal;
+        _ansiState = b == 0x1b ? AnsiEsc : AnsiNormal;
       }
       continue;
     }
@@ -1251,12 +1255,17 @@ static int ansi_self_test(void) {
   EditTerminalView *wrapView = [[EditTerminalView alloc] initForAnsiSelfTest];
   // Spelling decoration preserves foreground/background and participates in cache keys.
   EditTerminalView *spellView = [[EditTerminalView alloc] initForAnsiSelfTest];
-  ansi_feed(spellView, "\033[38;2;170;255;170;48;2;68;68;68;4;58;2;235;85;85mwrong\033[24m right\033[0m reset");
+  ansi_feed(spellView, "\033[0;38;2;224;224;224;48;2;32;32;32;4;58;2;235;85;85;38;2;255;166;10");
+  ansi_feed(spellView, "2mwrong\033[24m right\033[0m reset");
+  if (![[spellView lineText:17] isEqualToString:@"wrong right reset"]) {
+    fprintf(stderr, "ansi spelling sequence leaked into text: %s\n", [spellView lineText:20].UTF8String);
+    return 1;
+  }
   cell underlined = spellView.cells[0], plain = spellView.cells[6];
   NSDictionary *underAttrs = [spellView attrsForCell:&underlined];
   NSDictionary *plainAttrs = [spellView attrsForCell:&plain];
   if (!underlined.underline || plain.underline || spellView.cells[12].underline ||
-      underlined.underline_rgb[0] != 235 || underlined.fg[0] != 170 || underlined.bg[0] != 68 ||
+      underlined.underline_rgb[0] != 235 || underlined.fg[0] != 255 || underlined.bg[0] != 32 ||
       [underAttrs[NSUnderlineStyleAttributeName] intValue] != 1 ||
       [plainAttrs[NSUnderlineStyleAttributeName] intValue] != 0 || cell_same_text(&underlined, &plain)) {
     fprintf(stderr, "ansi spelling underline failed\n");
@@ -1298,7 +1307,11 @@ static int ansi_self_test(void) {
   longCsi[sizeof(longCsi) - 1] = '\0';
   ansi_feed(csiView, "\033[");
   ansi_feed(csiView, longCsi);
-  if (csiView.csiLength != 0 || [[csiView lineText:10] containsString:@"1"]) {
+  ansi_feed(csiView, "2mOK\033[");
+  ansi_feed(csiView, longCsi);
+  ansi_feed(csiView, "\033[7m!");
+  if (csiView.csiLength != 0 || ![[csiView lineText:4] isEqualToString:@"OK! "] ||
+      !csiView.cells[2].reverse) {
     fprintf(stderr, "ansi csi cap failed\n");
     return 1;
   }
