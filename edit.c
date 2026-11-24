@@ -176,6 +176,7 @@ struct buffer {
   int n_atoms;
   int atoms_cap;
   bool dirty;
+  bool kill_mark;
   bool read_only;
   int kind;
   int find_group_columns;
@@ -351,6 +352,7 @@ struct edit_state {
   size_t replace_start;
   size_t replace_end;
   bool find_prompt, chat_save_as;
+  int switch_default;
   bool find_home;
   char find_path[PATH_SIZE];
   size_t find_len;
@@ -456,6 +458,7 @@ static void init_state(edit_state * e) {
   e->layout_root = 0;
   e->tab_width = env_tab_width();
   e->yank_index = -1;
+  e->switch_default = -1;
   e->find_origin_pane = -1;
   e->find_pane = -1;
   e->batch_arrows = getenv("EDIT_BATCH_ARROWS") != NULL;
@@ -467,7 +470,7 @@ static void init_state(edit_state * e) {
 static bool reserve_buffer_slot(edit_state *e, int index) {
   size_t count = (size_t)index + 1;
   if (count <= e->buffer_capacity) return true;
-  size_t cap = e->buffer_capacity * 2;
+  size_t cap = e->buffer_capacity < 128 ? 128 : e->buffer_capacity * 2;
   if (cap < count) cap = count;
   if (cap > INT_MAX || cap > SIZE_MAX / sizeof(buffer)) return false;
   buffer *more = calloc(cap, sizeof(buffer));
@@ -1372,7 +1375,7 @@ void set_status(edit_state * e, const char * fmt, ...) {
 }
 
 static bool status_busy(edit_state * e) {
-  return e->footer[0] || e->debug_note_prompt || e->find_prompt ||
+  return e->footer[0] || e->debug_note_prompt || e->find_prompt || e->switch_default >= 0 ||
     e->command_prompt || e->run_prompt || e->goto_prompt || e->search_prompt ||
     e->replace_phase || e->prefix;
 }
@@ -1799,16 +1802,17 @@ static bool prompt_region_range(edit_state * e, prompt_slot * s,
 static const char * file_name(const char * path);
 static void track_rebuild(buffer * b);
 
-static int save_current_file(edit_state * e) {
-  buffer * b = active_buffer(e);
+static int save_modified_file(edit_state * e, buffer * b) {
   if (b->kind == BUFFER_FILE && b->dirty && buffer_save(b) != 0)
     return set_status(e, "save failed"), -1;
   return 0;
 }
 
 static int buffer_set_text(buffer * b, const char * name, int kind, const char * text) {
+  bool marked = b->kill_mark;
   buffer_free(b);
   if (buffer_blank_kind(b, name, kind) != 0) return -1;
+  b->kill_mark = marked;
   if (buffer_insert(b, 0, text, strlen(text)) != 0) return -1;
   b->dirty = false;
   return 0;
@@ -1900,7 +1904,7 @@ static int reload_buffer(buffer * b) {
   char path[PATH_SIZE];
   size_t cursor = b->cursor;
   size_t top = b->top;
-  bool read_only = b->read_only;
+  bool read_only = b->read_only, marked = b->kill_mark;
   if (snprintf(path, sizeof(path), "%s", b->path) >= (int) sizeof(path)) return -1;
   buffer_free(b);
   if (buffer_load(b, path) != 0) return -1;
@@ -1908,6 +1912,7 @@ static int reload_buffer(buffer * b) {
   b->cursor = cursor < len ? cursor : len;
   b->top = top < len ? top : len;
   b->read_only = read_only;
+  b->kill_mark = marked;
   return 0;
 }
 
@@ -1920,7 +1925,7 @@ static int ensure_scratch(edit_state * e) {
 
 static int switch_to_buffer(edit_state * e, int i) {
   if (i < 0 || i >= e->n_buffers) return set_status(e, "no buffer"), 0;
-  if (save_current_file(e) != 0) return 0;
+  if (save_modified_file(e, active_buffer(e)) != 0) return 0;
   save_pane_state(e);
   if (buffer_changed(&e->buffers[i]) && reload_buffer(&e->buffers[i]) != 0)
     return set_status(e, "open failed"), 0;
@@ -1943,7 +1948,7 @@ static int switch_to_path(edit_state * e, const char * path) {
   int i = path_buffer(e, path);
   if (i >= 0) return switch_to_buffer(e, i);
   if (!reserve_buffer_slot(e, e->n_buffers)) return set_status(e, "cannot allocate buffer"), 0;
-  if (save_current_file(e) != 0) return 0;
+  if (save_modified_file(e, active_buffer(e)) != 0) return 0;
   save_pane_state(e);
   bool exists = access(path, F_OK) == 0;
   if (buffer_load(&e->buffers[e->n_buffers], path) != 0)
@@ -1997,9 +2002,10 @@ static void refresh_buffer_list(edit_state * e) {
   output o = {0};
   for (int i = 0; i < e->n_buffers; i++)
     if (e->buffers[i].kind != BUFFER_LIST)
-      out_f(&o, "%c %s\n", (i == active_pane(e)->buffer) ? '*' : ' ', e->buffers[i].path);
+      out_f(&o, "%c %s\n", e->buffers[i].kill_mark ? 'D' : i == active_pane(e)->buffer ? '*' : ' ', e->buffers[i].path);
   buffer_set_text(&e->buffers[list], "*buffers*", BUFFER_LIST, o.data ? o.data : "");
   free(o.data);
+  clamp_panes(e, list);
 }
 
 static int edit_home_path(char * out, size_t n, const char * name, bool create) {
@@ -2225,6 +2231,7 @@ static int session_restore(edit_state * e) {
   }
   *e = saved;
   if (saved.buffers == saved.initial_buffers) e->buffers = e->initial_buffers;
+  refresh_buffer_list(e);
   return 1;
 }
 
@@ -3243,7 +3250,7 @@ static int mouse_click(edit_state * e, key_event * ev) {
     return 0;
   }
   if (e->comment_prompt) return 0;
-  if (prompt_footer_cursor(e) && ! e->find_prompt) return 0;
+  if (e->switch_default >= 0 || (prompt_footer_cursor(e) && ! e->find_prompt)) return 0;
   pane_rect rects[PANE_MAX];
   pane_rects(e, rects);
   int i = pane_at(e, ev->mouse_row, ev->mouse_col, rects);
@@ -3830,7 +3837,7 @@ static size_t render_buffer_line(edit_state * e, output * o, buffer * b, pane * 
       for (int r = 0; r < b->n_review && b->review[r].offset <= start; r++) review_line = &b->review[r];
   }
 
-  if (!b->chat && !b->render_highlighted && e->has_grammar && b->kind != BUFFER_FIND && b->kind != BUFFER_REVIEW) {
+  if (!b->chat && !b->render_highlighted && e->has_grammar && b->kind != BUFFER_FIND && b->kind != BUFFER_REVIEW && b->kind != BUFFER_LIST) {
     if (e->grammar.is_default) {
       syntax_point state = syntax_before(b, start);
       e->grammar.triple_quote = state.quote;
@@ -3863,6 +3870,7 @@ static size_t render_buffer_line(edit_state * e, output * o, buffer * b, pane * 
   const char * color = NULL, * tint = NULL;
   int attr = 0;
 
+  size_t basename = b->kind == BUFFER_LIST ? (size_t)(file_name(line) - line) : 0;
   if (search_sgrs) paint_search(e, line, n, start, search_sgrs);
 
   size_t col = 0;
@@ -3913,6 +3921,12 @@ static size_t render_buffer_line(edit_state * e, output * o, buffer * b, pane * 
     else if (suggested_byte(b, start + i)) sgr = CHANGE_SGR;
     else if (!selected && comment_byte(b, start + i, p->cursor) == 2) sgr = COMMENT_ACTIVE_SGR;
     else if (comment_byte(b, start + i, p->cursor) != 0) sgr = COMMENT_SGR;
+    else if (b->kind == BUFFER_LIST) {
+      if (line[0] == 'D') sgr = "38;2;235;145;145";
+      else if (i < basename) sgr = "38;2;150;155;165";
+      else if (n > 2 && line[2] == '*') sgr = "38;2;120;210;245";
+      if (p->cursor >= start && p->cursor < read) shade = "48;2;58;62;70";
+    }
     else if (b->kind == BUFFER_FIND) {
       bool dir = b->find_group_columns ? col < (size_t) b->find_dir_width * b->find_group_columns :
         n && line[n - 1] == '/';
@@ -4144,6 +4158,10 @@ static bool active_prompt_slot(edit_state * e, prompt_slot * s) {
                        &e->debug_note_pos, sizeof(e->debug_note)};
     return true;
   }
+  if (e->switch_default >= 0) {
+    *s = (prompt_slot){"Switch to buffer: ", e->find_path, &e->find_len, &e->find_pos, sizeof(e->find_path)};
+    return true;
+  }
   if (e->find_prompt && active_buffer(e)->kind != BUFFER_FIND) {
     *s = (prompt_slot){e->chat_save_as ? "save chat as: " : "find file: ", e->find_path, &e->find_len,
                        &e->find_pos, sizeof(e->find_path)};
@@ -4180,7 +4198,7 @@ static bool active_prompt_slot(edit_state * e, prompt_slot * s) {
 static bool prompt_footer_cursor(edit_state * e) {
   prompt_slot s;
   return e->footer[0] == '\0' && active_prompt_slot(e, &s) &&
-    (e->command_prompt || e->chat_save_as || strncmp(e->status, s.label, strlen(s.label)) == 0);
+    (e->command_prompt || e->chat_save_as || e->switch_default >= 0 || strncmp(e->status, s.label, strlen(s.label)) == 0);
 }
 
 // Scroll prompt text enough to keep its cursor before the help hint.
@@ -5609,11 +5627,10 @@ static int cmd_yank_pop(edit_state * e, int key) {
   return 0;
 }
 
+static int buffer_list_key(edit_state *e, int key);
+
 static int cmd_insert(edit_state * e, int key) {
-  if (active_buffer(e)->kind == BUFFER_LIST) {
-    if (key == KEY_ENTER) return switch_to_buffer(e, selected_buffer(e));
-    return set_status(e, "read only"), 0;
-  }
+  if (active_buffer(e)->kind == BUFFER_LIST) return buffer_list_key(e, key);
   if (active_buffer(e)->kind == BUFFER_FIND) {
     if (key != KEY_ENTER) return set_status(e, "read only"), 0;
     buffer * b = active_buffer(e);
@@ -5890,7 +5907,7 @@ static bool fallback_text_byte(char c) {
 }
 
 static bool fallback_context(edit_state * e, int key) {
-  return key >= 32 && key < 127 && e->prefix == 0 && ! e->find_prompt &&
+  return key >= 32 && key < 127 && e->prefix == 0 && ! e->find_prompt && e->switch_default < 0 &&
     (!e->spell.choosing || e->spell.native) &&
     ! e->command_prompt && ! e->comment_prompt && ! e->run_prompt && ! e->goto_prompt &&
     ! e->search_prompt && ! e->replace_phase &&
@@ -5919,7 +5936,7 @@ static bool arrow_key(int key) {
 }
 
 static bool arrow_batch_context(edit_state * e, int key) {
-  return e->batch_arrows && arrow_key(key) && e->prefix == 0 && ! e->find_prompt &&
+  return e->batch_arrows && arrow_key(key) && e->prefix == 0 && ! e->find_prompt && e->switch_default < 0 &&
     ! e->command_prompt && ! e->run_prompt && ! e->goto_prompt && ! e->search_prompt && ! e->replace_phase &&
     ! e->debug_recording && ! e->debug_note_prompt;
 }
@@ -6560,7 +6577,7 @@ static int run_submit(edit_state * e) {
     e->run_prompt = false;
     return set_status(e, "no file"), 0;
   }
-  if (save_current_file(e) != 0) {
+  if (save_modified_file(e, active_buffer(e)) != 0) {
     e->run_prompt = false;
     return 0;
   }
@@ -6744,46 +6761,45 @@ static void remove_buffer(edit_state *e, int dead, int next) {
     if (e->panes[i].help_return_buffer > dead) e->panes[i].help_return_buffer--;
     if (e->panes[i].buffer > dead) e->panes[i].buffer--;
   }
-  refresh_buffer_list(e);
 }
 
-static int kill_buffer(edit_state * e, bool save) {
-  int dead = active_pane(e)->buffer;
-  buffer * b = active_buffer(e);
-  if (b->kind == BUFFER_LIST) return set_status(e, "read only"), 0;
+static bool kill_buffer(edit_state *e, int dead, bool save) {
+  buffer *b = &e->buffers[dead];
+  if (b->kind == BUFFER_LIST) return set_status(e, "read only"), false;
   if (b->kind == BUFFER_REVIEW && b->review_source >= 0)
     e->buffers[b->review_source].comments_visible = false;
   if (b->kind == BUFFER_SCRATCH) {
     buffer_free(b);
     buffer_scratch(b);
-    active_pane(e)->cursor = 0;
-    active_pane(e)->top = 0;
+    clamp_panes(e, dead);
     set_status(e, "scratch");
-    return 0;
+    return true;
   }
-  if (save && save_current_file(e) != 0) {
+  if (save && save_modified_file(e, b) != 0) {
     if (b->chat) set_status(e, "save failed; C-c k discards chat");
-    return 0;
+    return false;
   }
 
   int next = previous_real_buffer(e, dead);
   if (next < 0 || next == dead) next = ensure_scratch(e);
-  if (next < 0) return set_status(e, "scratch failed"), 0;
+  if (next < 0) return set_status(e, "scratch failed"), false;
   remove_buffer(e, dead, next);
   set_status(e, "killed");
-  return 0;
+  return true;
 }
 
 static int cmd_kill_buffer(edit_state * e, int key) {
   (void) key;
-  return kill_buffer(e, true);
+  if (kill_buffer(e, active_pane(e)->buffer, true)) refresh_buffer_list(e);
+  return 0;
 }
 
 #ifdef EDIT_COMPLETION
 static int cmd_kill_chat(edit_state * e, int key) {
   (void) key;
   if (!active_buffer(e)->chat) return set_status(e, "select a chat buffer first"), 0;
-  return kill_buffer(e, false);
+  if (kill_buffer(e, active_pane(e)->buffer, false)) refresh_buffer_list(e);
+  return 0;
 }
 #endif
 
@@ -6798,6 +6814,40 @@ static int selected_buffer(edit_state * e) {
     if (n++ == (int) line - 1) return i;
   }
   return -1;
+}
+
+// Each list row refers to one live buffer. Kill from the end so later indices stay valid.
+static int buffer_list_key(edit_state *e, int key) {
+  if (key == 'x') {
+    int killed = 0, failed = 0;
+    for (int i = e->n_buffers - 1; i >= 0; i--) {
+      if (!e->buffers[i].kill_mark) continue;
+      if (kill_buffer(e, i, true)) killed++;
+      else failed++;
+    }
+    if (killed) {
+      refresh_buffer_list(e);
+      buffer *list = active_buffer(e);
+      pane *p = active_pane(e);
+      p->cursor = p->cursor == buffer_len(list) ? prev_line(list, p->cursor) : line_start(list, p->cursor);
+      p->preferred_col = SIZE_MAX;
+    }
+    if (failed) set_status(e, "%d killed, %d still marked (could not close)", killed, failed);
+    else if (killed) set_status(e, "killed %d buffer%s", killed, killed == 1 ? "" : "s");
+    else set_status(e, "no buffers marked");
+    return 0;
+  }
+  int id = selected_buffer(e);
+  if (key == KEY_ENTER) return switch_to_buffer(e, id);
+  if (key != 'k' && key != 'u') return set_status(e, "buffers: k mark, u unmark, x execute"), 0;
+  if (id < 0) return set_status(e, "no buffer on this line"), 0;
+  e->buffers[id].kill_mark = key == 'k';
+  refresh_buffer_list(e);
+  pane *p = active_pane(e);
+  size_t next = next_line(active_buffer(e), p->cursor);
+  if (next < buffer_len(active_buffer(e))) p->cursor = next;
+  p->preferred_col = SIZE_MAX;
+  return 0;
 }
 
 static int cmd_buffer_list(edit_state * e, int key) {
@@ -6834,15 +6884,69 @@ static int cmd_buffer_list(edit_state * e, int key) {
   e->panes[target].preferred_col = SIZE_MAX;
   e->panes[target].mark_active = false;
   e->active_pane = target;
-  set_status(e, "buffers");
+  set_status(e, "buffers: k mark, u unmark, x execute");
   return 0;
+}
+
+// Exact paths take precedence over short names, then unique prefixes.
+static int match_buffer(edit_state *e, const char *name) {
+  int exact = -1, prefix = -1;
+  bool path = strchr(name, '/') != NULL;
+  size_t len = strlen(name);
+  for (int i = 0; i < e->n_buffers; i++) {
+    buffer *b = &e->buffers[i];
+    if (b->kind == BUFFER_LIST) continue;
+    if (!strcmp(b->path, name)) return i;
+    const char *label = path ? b->path : file_name(b->path);
+    if (!strcmp(label, name)) exact = exact == -1 ? i : -2;
+    if (!strncmp(label, name, len)) prefix = prefix == -1 ? i : -2;
+  }
+  return exact == -1 ? prefix : exact;
+}
+
+static void set_switch_name(edit_state *e, int id, bool full_path) {
+  const char *path = e->buffers[id].path, *name = file_name(path);
+  if (full_path || match_buffer(e, name) != id) name = path;
+  snprintf(e->find_path, sizeof(e->find_path), "%s", name);
+  e->find_pos = e->find_len = strlen(e->find_path);
+}
+
+static int switch_dispatch(edit_state *e, int key) {
+  prompt_slot s;
+  active_prompt_slot(e, &s);
+  if (key != KEY_ENTER && key != KEY_CTRL('i')) {
+    prompt_edit(e, &s, key);
+    return 0;
+  }
+  int id = e->find_len ? match_buffer(e, e->find_path) : e->switch_default;
+  if (id < 0) return set_footer(e, id == -2 ? "ambiguous buffer; type more or use its full path" : "no matching buffer"), 0;
+  clear_prompt_mark(e);
+  e->footer[0] = 0;
+  if (key == KEY_CTRL('i')) {
+    set_switch_name(e, id, strchr(e->find_path, '/') != NULL);
+    return 0;
+  }
+  e->switch_default = -1;
+  return switch_to_buffer(e, id);
 }
 
 static int cmd_cycle_buffer(edit_state * e, int key) {
   int next = next_hidden_buffer(e, active_pane(e)->buffer);
   (void) key;
   if (next < 0) next = next_real_buffer(e, active_pane(e)->buffer);
-  return (next < 0) ? set_status(e, "no buffer"), 0 : switch_to_buffer(e, next);
+  if (next < 0) return set_status(e, "no buffer"), 0;
+  if (e->n_buffers - (list_buffer(e) >= 0) <= 2) return switch_to_buffer(e, next);
+  if (e->find_prompt) find_close_created_pane(e);
+  e->chat_save_as = false;
+  e->find_prompt = false;
+  e->switch_default = next;
+  set_switch_name(e, next, false);
+  e->prompt_overflow = NULL;
+  e->prompt_mark_text = e->find_path;
+  e->prompt_mark_active = true;
+  e->prompt_mark = 0;
+  e->footer[0] = 0;
+  return 0;
 }
 
 static int search_move(edit_state * e, bool reverse, bool skip_current) {
@@ -7062,6 +7166,7 @@ static int cmd_cancel(edit_state * e, int key) {
       for (int i = 0; i < e->n_buffers; i++) {
         if (e->buffers[i].kind == BUFFER_REVIEW && e->buffers[i].review_source == e->comment_source) {
           remove_buffer(e, i, e->comment_source);
+          refresh_buffer_list(e);
           break;
         }
       }
@@ -7289,8 +7394,8 @@ static const char HELP_TEXT[] =
   "  C-x C-f                           find file\n"
   "  Tab                               complete file prompt\n"
   "  C-x C-s                           save file\n"
-  "  C-x b                             switch buffer\n"
-  "  C-x C-b                           list buffers\n"
+  "  C-x b                             switch buffer (choose by name with 3 or more)\n"
+  "  C-x C-b                           list buffers: k mark to kill, u unmark, x execute\n"
   "  C-x k                             kill buffer\n"
   "\n"
   "Panes/windows\n"
@@ -8069,6 +8174,14 @@ static int dispatch_key(edit_state * e, int key) {
   if (key == KEY_CTRL('g') && !active_prompt_slot(e,&s) && active_buffer(e)->chat && chat_stop(e,active_buffer(e)))
     return set_status(e,"chat canceled"),0;
 #endif
+  if (e->switch_default >= 0) {
+    if (key != KEY_CTRL('g')) return action_other(e), switch_dispatch(e, key);
+    e->switch_default = -1;
+    e->footer[0] = 0;
+    e->prompt_overflow = NULL;
+    clear_prompt_mark(e);
+    return set_status(e, "cancel"), 0;
+  }
   if (key == KEY_CTRL('g') || (key == KEY_ESC && active_buffer(e)->kind == BUFFER_HELP))
     return action_other(e), cmd_cancel(e, key);
   if (e->command_prompt) return command_dispatch(e, key);
@@ -8354,7 +8467,7 @@ static int tui(const char * path) {
     } else if (key == KEY_PASTE_START && e.spell.choosing && !e.spell.native) {
       output ignored = read_paste(&e);
       free(ignored.data);
-    } else if (key == KEY_PASTE_START && (e.find_prompt || e.search_prompt ||
+    } else if (key == KEY_PASTE_START && (e.switch_default >= 0 || e.find_prompt || e.search_prompt ||
                e.replace_phase || e.command_prompt || e.run_prompt || e.goto_prompt ||
                e.comment_prompt || (active_buffer(&e)->kind == BUFFER_REVIEW &&
                review_comment_at(active_buffer(&e), active_pane(&e)->cursor, &(size_t){0}) >= 0))) {

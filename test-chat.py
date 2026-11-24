@@ -193,7 +193,7 @@ with tempfile.TemporaryDirectory() as directory:
             os.write(fd, b"\x18o\x18\x13")
             wait(b"saved")
             assert doc.read_text().strip() == "new", doc.read_text()
-            os.write(fd, b"\x18b")
+            os.write(fd, b"\x18b\r")
             wait(b"opened created.c")
             os.write(fd, b"\x18\x13")
             wait(b"saved")
@@ -281,10 +281,17 @@ with tempfile.TemporaryDirectory() as directory:
             occupied.write_text("another window's chat")
             os.write(fd, b"unsavable draft\x18k")
             assert b"unsavable draft" in wait(b"save failed")
+            os.write(fd, b"\x18\x02")
+            wait(b"buffers: k mark")
+            os.write(fd, b"\x1b>\x10kx")
+            assert b"chat-3.editchat" in wait(b"1 still marked (could not close)")
+            os.write(fd, b"u\x18o")
+            wait(b"other pane")
             os.write(fd, b"\x03k")
             wait(b"killed")
             os.write(fd, b"\x18\x02")
-            assert b"chat-3.editchat" not in wait(b"*buffers*")
+            listed = wait(b"buffers: k mark")
+            assert b"chat-3.editchat" not in listed, re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", listed)[-6000:]
             assert occupied.read_text() == "another window's chat"
         # Exercise both scopes through M-x from a live source pane.
         source = root / "ratio.c"
@@ -297,8 +304,9 @@ with tempfile.TemporaryDirectory() as directory:
             proc, fd = launch(source)
             wait(b"C-h help")
             if selected:
-                # Seven open files previously left just one slot for both review and chat.
-                for index in range(6):
+                # Cross 128 open files in the fixture and exercise the old eight-slot boundary live.
+                background_files = 6 if live else 128
+                for index in range(background_files):
                     name = f"keep-{index}.c"
                     (root / name).write_text(f"// open file {index}\n")
                     os.write(fd, b"\x18\x06" + name.encode() + b"\r")
@@ -327,7 +335,7 @@ with tempfile.TemporaryDirectory() as directory:
             sidecar = Path(str(source) + ".edits")
             assert source.read_text() == original and "WARNING:" in sidecar.read_text()
             if selected:
-                # Restore the nine-buffer session with the source, review and fresh chat still open.
+                # Restore the source, review, chat and every background file.
                 proc.send_signal(signal.SIGTERM)
                 wait(b"\x1b[?1049l")
                 assert proc.wait(timeout=5) == 0
@@ -354,9 +362,16 @@ with tempfile.TemporaryDirectory() as directory:
             assert warning < annotated.index("return x / y;"), annotated
             if selected:
                 assert annotated.startswith(original.splitlines(True)[0]), annotated
-                for index in range(6):
-                    os.write(fd, b"\x18b")
+                for index in range(background_files):
+                    os.write(fd, b"\x18b\r")
                     wait(f"opened keep-{index}.c".encode())
+                if not live:
+                    os.write(fd, b"\x18\x02")
+                    wait(b"buffers: k mark")
+                    os.write(fd, b"\x0e" + b"k" * background_files + b"x")
+                    wait(f"killed {background_files} buffers".encode())
+                    for index in range(background_files):
+                        assert (root / f"keep-{index}.c").read_text() == f"// open file {index}\n"
         # Replay the Swift selection and attempt the adjacent edit through both mutation paths.
         proc.kill()
         proc.wait()

@@ -2294,9 +2294,48 @@ case "$(cat "$tmp.head")" in *alpha*) ;; *) exit 1;; esac
 
 python3 ./tui_view.py 5:100 "^x^fb
 ^x^fgamma
-<c-x>b<c-x>3<c-x>o<c-x>b<c-x>b<c-x>o<c-x>b" "$dir/a" > "$out"
+<c-x>b
+<c-x>3<c-x>o<c-x>b
+<c-x>b
+<c-x>o<c-x>b
+" "$dir/a" > "$out"
 sed -n '1p' "$out" > "$tmp.head"
 case "$(cat "$tmp.head")" in *beta*gamma*) ;; *) exit 1;; esac
+
+# Choose by name, complete a prefix, reject ambiguous names, or cancel back to the source.
+buffer_dir="$spell_dir/buffers"
+mkdir -p "$buffer_dir/other"
+printf 'alpha\n' > "$buffer_dir/a"
+printf 'beta\n' > "$buffer_dir/b"
+printf 'gamma\n' > "$buffer_dir/gamma"
+printf 'other alpha\n' > "$buffer_dir/other/a"
+open_three='^x^fb
+^x^fother/a
+'
+python3 ./tui_view.py 6:100 "${open_three}^xba
+" "$buffer_dir/a" > "$out"
+grep -q 'ambiguous.buffer' "$out"
+python3 ./tui_view.py 6:100 "${open_three}^xb$buffer_dir/a
+" "$buffer_dir/a" > "$out"
+grep -q '^>01:alpha$' "$out"
+python3 ./tui_view.py 6:100 "${open_three}^xbxyz^g" "$buffer_dir/a" > "$out"
+grep -q '^>01:other.alpha$' "$out"
+python3 ./tui_view.py 6:100 '^x^fb
+^x^fgamma
+^xbgam<tab>
+' "$buffer_dir/a" > "$out"
+grep -q 'opened.gamma' "$out"
+
+# Mark three files, unmark the middle one and close the other two, saving the dirty file.
+python3 ./tui_view.py 9:200 '^x^fb
+^x^fgamma
+X^x^bkkk<up>ux' "$buffer_dir/a" > "$out"
+grep -q 'killed.2.buffers' "$out"
+grep -Fq "$buffer_dir/b" "$out"
+if grep -Fq "$buffer_dir/gamma" "$out" || grep -Fq "$buffer_dir/a" "$out"; then exit 1; fi
+grep -q '^X' "$buffer_dir/gamma"
+./edit --render-keys-color 5:160 xbk "$buffer_dir/a" > "$out"
+grep -Fq '38;2;235;145;145;48;2;58;62;70mD ' "$out"
 
 printf 'alpha\n' > "$dir/a"
 printf '%s\n' "$dir/b" > "$recent"

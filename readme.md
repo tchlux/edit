@@ -115,9 +115,14 @@ inserted as one undoable edit.
 ### Files, Buffers, and Panes
 
 - `C-x C-f` finds a file.
-- `C-x b` rotates buffers.
+- `C-x b` switches immediately with one or two available buffers. With three or more,
+  Enter accepts the highlighted default. Type a buffer name, a unique prefix, or
+  a full path to choose another. Tab completes a unique match and `C-g` cancels.
+  The buffer table grows on demand, including beyond 128 open buffers.
 - `C-x k` kills the current virtual buffer.
-- `C-x C-b` shows session buffers.
+- `C-x C-b` shows session buffers. In the list, `k` marks a row with `D`,
+  `u` removes its mark, and `x` kills the marked buffers. Modified file and chat
+  buffers are saved as with `C-x k`. A buffer that fails to save stays marked.
 - `C-x C-s` saves.
 - `C-x C-c` quits.
 - `C-x 2` splits below.
