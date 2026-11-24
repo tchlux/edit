@@ -589,9 +589,17 @@ static NSString *consume(EditChat *c, NSData *data) {
       continue;
     }
     id event = json([NSData dataWithBytes:line length:n]);
-    if (![event isKindOfClass:NSDictionary.class] || event[@"error"] ||
-        ![event[@"choices"] isKindOfClass:NSArray.class])
-      return @"Light returned an invalid or failed stream.";
+    if (![event isKindOfClass:NSDictionary.class]) return @"Expected a JSON object in the Light stream.";
+    id error = event[@"error"];
+    if (error && error != NSNull.null) {
+      NSDictionary *details = [error isKindOfClass:NSDictionary.class] ? error : nil;
+      NSString *message = details ? string(details[@"message"]) : string(error);
+      id code = details[@"code"];
+      if (!message.length) message = @"The server interrupted the stream.";
+      return code && code != NSNull.null ? [NSString stringWithFormat:@"Light (%@): %@", code, message]
+                                        : [@"Light: " stringByAppendingString:message];
+    }
+    if (![event[@"choices"] isKindOfClass:NSArray.class]) return @"Missing choices array in the Light stream.";
     if (!c.model.length && string(event[@"model"]).length) c.model = event[@"model"];
     id choice = [event[@"choices"] firstObject];
     if (!choice) continue;

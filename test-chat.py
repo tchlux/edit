@@ -48,6 +48,14 @@ class Fixture(BaseHTTPRequestHandler):
         events = []
         reason = "stop"
         source = str(root / "example.c")
+        if body["messages"][-1]["content"] == "stream error fixture":
+            call = {"index": 0, "id": "unfinished", "function": {"name": "create_buffer",
+                    "arguments": json.dumps({"name": "unfinished.c", "text": "partial"})}}
+            for event in ({"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]},
+                          {"error": {"code": "failed", "message": "Model emitted an invalid tool call"}}):
+                self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
         if paused:
             delta = {"reasoning_content": "Still thinking.", "tool_calls": [
                 {"index": 0, "id": "pending", "type": "function",
@@ -94,7 +102,7 @@ class Fixture(BaseHTTPRequestHandler):
         else:
             events.extend([{"reasoning_content": "Looking back."}, {"content": "Round finished."}])
         for delta in events:
-            frame = {"model": "fixture", "choices": [{"delta": delta, "finish_reason": None}]}
+            frame = {"model": "fixture", "choices": [{"delta": delta, "finish_reason": None}], "error": None}
             self.wfile.write(b"data: " + json.dumps(frame).encode() + b"\n\n")
             if len(sent) == 1 and "reasoning_content" in delta:
                 release.wait(8)
@@ -367,6 +375,7 @@ with tempfile.TemporaryDirectory() as directory:
                 scope = f"selected bytes [{start}, {end})" if selected else "innermost function containing the cursor"
                 assert str(source) in instruction and f"Cursor: byte {start} (line 2, column 1)" in instruction
                 assert scope in instruction and "WARNING:" in instruction
+                assert ("read_buffer" in instruction) == (not selected)
             os.write(fd, b"\x18o\x18\x13")
             wait(b"saved")
             sidecar = Path(str(source) + ".edits")
@@ -476,6 +485,20 @@ with tempfile.TemporaryDirectory() as directory:
             results = [m["content"] for m in sent[-1]["messages"] if m["role"] == "tool"]
             assert results and all("review changed" in result for result in results), results
             assert source.read_text() == original and not Path(str(source) + ".edits").exists()
+            # A valid error event after a tool fragment interrupts the turn with Light's diagnostic.
+            os.write(fd, b"\x1bxchat-new\r")
+            wait(b"Enter sends")
+            count = len(sent)
+            os.write(fd, b"stream error fixture\r")
+            wait(b"chat interrupted")
+            os.write(fd, b"\x18\x13")
+            wait(b"saved")
+            archive = max(root.glob("*.editchat"), key=lambda path: path.stat().st_mtime_ns)
+            last = json.loads(archive.read_bytes().split(b"\n", 1)[1])["messages"][-1]
+            assert "Model emitted an invalid tool call" in last["partial"] and "failed" in last["partial"]
+            assert len(sent) == count + 1
+            os.write(fd, b"\x18\x02")
+            assert b"unfinished.c" not in wait(b"buffers: k mark").split(b"\x1b[?25l\x1b[H")[-1]
     finally:
         annotation_resume.set()
         release.set()

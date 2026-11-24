@@ -309,8 +309,9 @@ static int cmd_chat_annotate(edit_state *e, int key) {
   chat_info(e, source_id, &info, &doc);
   chat_bind_annotation(chat, &info, start, end, point);
   output prompt = {0};
-  out_f(&prompt, "%s\nBuffer: %s\nCursor: byte %zu (line %zu, column %zu)\nScope: ",
-        chat_annotate_prompt, source->path, point, line, column);
+  out_f(&prompt, "%s\n\n%s\nBuffer: %s\nCursor: byte %zu (line %zu, column %zu)\nScope: ",
+        chat_annotate_prompt, selected ? chat_annotate_selection : chat_annotate_function,
+        source->path, point, line, column);
   if (selected) {
     out_f(&prompt, "selected bytes [%zu, %zu), end exclusive. Exact selection follows:\n", start, end);
     size_t len = end - start;
