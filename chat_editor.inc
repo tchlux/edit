@@ -132,7 +132,8 @@ bool chat_info(edit_state *e, int i, chat_buffer_info *info, buffer **document) 
                              .point = b->cursor,
                              .writable = !b->chat && !read_only_buffer(b) &&
                                          (b->kind == BUFFER_FILE || b->kind == BUFFER_SCRATCH),
-                             .dirty = b->dirty};
+                             .revision = b->revision, .review_version = b->review_version,
+                             .suggested = b->suggested, .dirty = b->dirty};
   for (int j = 0; j < e->n_panes; j++) {
     pane *p = &e->panes[j];
     if (p->buffer != i) continue;
@@ -200,6 +201,56 @@ const char *chat_edit(edit_state *e, buffer *b, size_t pos, size_t remove, const
   return rc ? "Edit failed." : "Applied in Edit.";
 }
 
+// A partial first line can host a comment when only its indentation precedes the selection.
+size_t chat_line_anchor(buffer *source, size_t pos, bool *crlf) {
+  size_t start = line_start(source, pos);
+  for (size_t i = start; i < pos; i++)
+    if (buffer_at(source, i) != ' ' && buffer_at(source, i) != '\t') return SIZE_MAX;
+  syntax_point state = syntax_before(source, start);
+  if (state.quote || state.block || state.fence) return SIZE_MAX;
+  size_t end = line_end(source, pos);
+  *crlf = end < buffer_len(source) ? end && buffer_at(source, end - 1) == '\r'
+                                   : start >= 2 && buffer_at(source, start - 2) == '\r';
+  size_t prev = start ? start - 1 : 0;
+  if (prev && buffer_at(source, prev - 1) == '\r') prev--;
+  if (prev && buffer_at(source, prev - 1) == '\\') return SIZE_MAX;
+  return start;
+}
+
+// Reserve the gap and undo records before inserting the validated batch, last anchor first.
+bool chat_propose(edit_state *e, buffer *source, const chat_insertion *items, int count) {
+  if (!source->suggested || read_only_buffer(source)) return false;
+  if (!count) return true;
+  size_t total = 0;
+  for (int i = 0; i < count; i++) total += items[i].len;
+  if (buffer_gap(source, total)) return false;
+  int old = source->n_history;
+  unsigned group = ++source->history_group;
+  for (int i = count - 1; i >= 0; i--) {
+    if (history_add(source, HIST_INSERT, items[i].pos, items[i].text, items[i].len, group)) {
+      while (source->n_history > old) history_free_one(&source->history[--source->n_history]);
+      return false;
+    }
+  }
+  // Replace any redo tail with the already allocated records.
+  source->n_history = old;
+  history_truncate(source);
+  memmove(source->history + source->undo_at, source->history + old, count * sizeof(history));
+  source->n_history = source->undo_at + count;
+  pane *p = active_pane(e);
+  pane saved = *p;
+  p->buffer = (int)(source - e->buffers);
+  for (int i = count - 1; i >= 0; i--) {
+    edit_insert_raw(e, items[i].pos, items[i].text, items[i].len);
+    if (saved.buffer == p->buffer && p->cursor >= items[i].pos) p->cursor += items[i].len;
+  }
+  if (saved.buffer != p->buffer) *p = saved;
+  source->undo_at = source->redo_end = source->n_history;
+  buffer_refresh_dirty(source);
+  track_rebuild(source);
+  return true;
+}
+
 buffer *chat_active(edit_state *e, bool writing) {
   buffer *b = active_buffer(e);
   if (b->chat) {
@@ -222,20 +273,35 @@ static int cmd_chat_annotate(edit_state *e, int key) {
       (source->kind != BUFFER_FILE && source->kind != BUFFER_SCRATCH))
     return set_status(e, "select an editable source buffer"), 0;
 
-  // Capture point and region before opening the new chat pane.
-  size_t start, end, line, column;
-  pos_line_col(source, p->cursor, &line, &column);
-  char scope[128] = "innermost function containing the cursor";
-  if (region_range(p, &start, &end))
-    snprintf(scope, sizeof(scope), "selected bytes [%zu, %zu), end exclusive", start, end);
-  char prompt[sizeof(chat_annotate_prompt) + PATH_SIZE + 256];
-  int len = snprintf(prompt, sizeof(prompt), "%s\nBuffer: %s\nCursor: byte %zu (line %zu, column %zu)\nScope: %s",
-                     chat_annotate_prompt, source->path, p->cursor, line, column, scope);
-  if (len < 0 || (size_t)len >= sizeof(prompt)) return set_status(e, "annotation prompt too long"), 0;
+  size_t point = p->cursor, start = SIZE_MAX, end = 0, line, column;
+  bool selected = region_range(p, &start, &end);
+  pos_line_col(source, point, &line, &column);
+  if (!source->suggested) cmd_suggested(e, 0);
+  if (!source->suggested) return 0;
+  source->comments_visible = true;
+  render(e);
   buffer *chat = chat_target(e, true);
   if (!chat) return 0;
-  if (buffer_insert(chat, buffer_len(chat), prompt, (size_t)len))
-    return set_status(e, "cannot insert annotation prompt"), 0;
+
+  chat_buffer_info info;
+  buffer *doc;
+  chat_info(e, (int)(source - e->buffers), &info, &doc);
+  chat_bind_annotation(chat, &info, start, end, point);
+  output prompt = {0};
+  out_f(&prompt, "%s\nBuffer: %s\nCursor: byte %zu (line %zu, column %zu)\nScope: ",
+        chat_annotate_prompt, source->path, point, line, column);
+  if (selected) {
+    out_f(&prompt, "selected bytes [%zu, %zu), end exclusive. Exact selection follows:\n", start, end);
+    size_t len = end - start;
+    char *text = chat_slice(source, start, &len);
+    size_t expected = prompt.len + len;
+    if (text) out_add(&prompt, text, len);
+    free(text);
+    if (prompt.len != expected) { free(prompt.data); return set_status(e, "cannot read selection"), 0; }
+  } else out_s(&prompt, "innermost function containing the cursor");
+  int rc = !prompt.data || buffer_insert(chat, buffer_len(chat), prompt.data, prompt.len);
+  free(prompt.data);
+  if (rc) return set_status(e, "cannot insert annotation prompt"), 0;
   return chat_command(e, CHAT_SEND);
 }
 static int chat_decode(buffer *b) {

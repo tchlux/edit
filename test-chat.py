@@ -18,6 +18,8 @@ live = "--live" in sys.argv
 sent = []
 release = threading.Event()
 hold = threading.Event()
+annotation_resume = threading.Event()
+annotation_resume.set()
 
 
 # Emit an SSE response for one round of a synthetic agent session.
@@ -32,7 +34,7 @@ class Fixture(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         sent.append(body)
-        assert self.path == "/v1/chat/completions" and body["stream"] and len(body["tools"]) == 5
+        assert self.path == "/v1/chat/completions" and body["stream"]
         paused = body["messages"][-1]["content"] == "interrupt me"
         if paused and sum(r["messages"][-1]["content"] == "interrupt me" for r in sent) == 1:
             self.send_response(503)
@@ -54,11 +56,29 @@ class Fixture(BaseHTTPRequestHandler):
             hold.wait(15)
             return
         if body["messages"][-1]["role"] == "user" and body["messages"][-1]["content"].startswith("Annotate "):
-            original = "    return x / y;"
-            args = {"name": "ratio.c", "old_text": original,
-                    "new_text": "    // WARNING: A zero divisor causes undefined behavior.\n" + original}
-            events.append({"tool_calls": [{"index": 0, "id": "annotate", "type": "function",
-                                           "function": {"name": "edit_buffer", "arguments": json.dumps(args)}}]})
+            prompt = body["messages"][-1]["content"]
+            if "Helper.swift" in prompt:
+                assert [t["function"]["name"] for t in body["tools"]] == ["propose_annotations"]
+                assert prompt.endswith(failure) and "func access" not in prompt
+                good = {"before_line": 1, "comment": "Exposes the supplied message as the localized description."}
+                assert "selected bytes [1233, 1393)" in prompt
+                annotation_resume.wait(15)
+                calls = [("edit_buffer", {"name": "Helper.swift", "old_text": "switch", "new_text": "changed"}),
+                         ("propose_annotations", {"annotations": [good, {"before_line": 8, "comment": "Wrong scope."}]}),
+                         ("propose_annotations", {"annotations": [good]})]
+            else:
+                function = original[:original.index("}\n") + 1]
+                selected = "Exact selection follows:" in prompt
+                args = {"annotations": [{"before_line": 1 if selected else 2,
+                                         "comment": "WARNING: A zero divisor causes undefined behavior."}]}
+                if not selected:
+                    args["function_text"] = function
+                    args["annotations"].insert(0, {"before_line": 2, "comment": "Integer division truncates toward zero."})
+                    args["annotations"].insert(0, {"before_line": 1, "comment": "Compute the integer ratio."})
+                calls = [("propose_annotations", args)]
+            for index, (name, args) in enumerate(calls):
+                events.append({"tool_calls": [{"index": index, "id": f"annotation_{index}", "type": "function",
+                                               "function": {"name": name, "arguments": json.dumps(args)}}]})
             reason = "tool_calls"
         elif len(sent) == 1:
             events.append({"reasoning_content": "Reading the open document."})
@@ -182,7 +202,7 @@ with tempfile.TemporaryDirectory() as directory:
             history = sent[1]["messages"]
             assert history[0]["content"] == system and history[1]["content"] == "First line.\n" + prompt.decode()
             assert history[2]["reasoning_content"] == "Reading the open document."
-            assert len(history[2]["tool_calls"]) == 5
+            assert len(sent[0]["tools"]) == len(history[2]["tool_calls"]) == 5
             assert "cursor 1" in history[3]["content"] and history[4]["content"] == "old\n", history
             assert history[5]["content"] == "Applied in Edit." and history[6]["content"] == "Created in Edit.", history
             assert "chat-clear" in history[7]["content"]
@@ -278,7 +298,13 @@ with tempfile.TemporaryDirectory() as directory:
             wait(b"C-h help")
             os.write(fd, b"\x0e\x01" + (b"\x05\x00\x01" if selected else b"") + b"\x1bxchat-annotate\r")
             wait(b"chat finished", 210 if live else 10)
-            if not live:
+            if live:
+                os.write(fd, b"\x18\x13")
+                wait(b"saved")
+                archive = max(root.glob("*.editchat"), key=lambda path: path.stat().st_mtime_ns)
+                history = json.loads(archive.read_bytes().split(b"\n", 1)[1])["messages"]
+                print([(m["role"], m.get("content"), m.get("tool_calls")) for m in history[2:]])
+            else:
                 messages = sent[-2]["messages"]
                 assert [m["role"] for m in messages] == ["system", "user"]
                 instruction = messages[1]["content"]
@@ -287,8 +313,21 @@ with tempfile.TemporaryDirectory() as directory:
                 scope = f"selected bytes [{start}, {end})" if selected else "innermost function containing the cursor"
                 assert str(source) in instruction and f"Cursor: byte {start} (line 2, column 1)" in instruction
                 assert scope in instruction and "WARNING:" in instruction
-            os.write(fd, b"\x18o\x18\x13")
+            os.write(fd, b"\x18o\x18o\x18\x13")
             wait(b"saved")
+            sidecar = Path(str(source) + ".edits")
+            assert source.read_text() == original and "WARNING:" in sidecar.read_text()
+            if not live and not selected:
+                assert b"changes 2\n" in sidecar.read_bytes()
+                assert "Integer division truncates toward zero.\n    // WARNING:" in sidecar.read_text()
+                os.write(fd, b"\x18u\x18\x13")
+                wait(b"saved")
+                assert b"changes 0\n" in sidecar.read_bytes()
+                os.write(fd, b"\x18r")
+                wait(b"redo")
+            os.write(fd, b"\x03a\x18\x13")
+            wait(b"saved")
+            assert not sidecar.exists()
             annotated = source.read_text()
             assert "WARNING:" in annotated and annotated.endswith("int untouched(void) { return 42; }\n"), annotated
             # This fixture has no strings or pre-existing comments, so compare every code line directly.
@@ -298,7 +337,65 @@ with tempfile.TemporaryDirectory() as directory:
             assert warning < annotated.index("return x / y;"), annotated
             if selected:
                 assert annotated.startswith(original.splitlines(True)[0]), annotated
+        # Replay the Swift selection and attempt the adjacent edit through both mutation paths.
+        proc.kill()
+        proc.wait()
+        os.close(fd)
+        failure = ("struct Failure: LocalizedError {\n    let message: String\n"
+                   "    init(_ message: String) { self.message = message }\n"
+                   "    var errorDescription: String? { message }\n}\n")
+        assert len(failure.encode()) == 160
+        source = root / "Helper.swift"
+        # Match the reported byte offsets with UTF-8 text before the selection.
+        header = ("// Café " + "x" * 37 + "\n") * 25
+        header += "//" + "x" * (1233 - len(header.encode()) - 3) + "\n"
+        select_failure = b"\x1b<" + b"\x0e" * header.count("\n") + b"\x00" + b"\x0e" * 5
+        original = header + failure + '\nfunc access() -> String {\n    switch status { default: return "unknown" }\n}\n'
+        source.write_text(original)
+        proc, fd = launch(source)
+        wait(b"C-h help")
+        # Start review manually and leave an existing suggestion below the selected declaration.
+        os.write(fd, b"\x03e\x1b>// prior review\r" + select_failure + b"\x1bxchat-annotate\r")
+        wait(b"chat finished", 210 if live else 10)
+        os.write(fd, b"\x18o\x18o\x18\x13")
+        wait(b"saved")
+        tracked = Path(str(source) + ".edits").read_bytes()
+        proposed = re.search(rb"\nproposed (\d+)\n", tracked)
+        text = tracked[proposed.end():proposed.end() + int(proposed[1])].decode()
+        assert source.read_text() == original
+        assert text[text.index("\nfunc access"):] == original[original.index("\nfunc access"):] + "// prior review\n", text
+        if not live:
+            assert text.startswith(header + "// Exposes the supplied message") and text.count("// Exposes") == 1
+            results = [m["content"] for m in sent[-1]["messages"] if m["role"] == "tool"]
+            assert "Only annotation" in results[0] and "outside" in results[1] and "Staged 1" in results[2], results
+        os.write(fd, b"\x03r\x18\x13")
+        wait(b"saved")
+        assert source.read_text() == original and not Path(str(source) + ".edits").exists()
+        # A dirty source cannot start review or dispatch an annotation request.
+        requests = len(sent)
+        os.write(fd, b"x\x1bxchat-annotate\r")
+        wait(b"save before starting suggestions")
+        assert len(sent) == requests
+        if not live:
+            # Close review while the model is in flight, then deliver the previously valid proposal.
+            proc.kill()
+            proc.wait()
+            os.close(fd)
+            proc, fd = launch(source)
+            wait(b"C-h help")
+            annotation_resume.clear()
+            os.write(fd, select_failure + b"\x1bxchat-annotate\r")
+            wait(b"chat running")
+            os.write(fd, b"\x18o\x18o\x03r\x18\x13")
+            wait(b"saved")
+            os.write(fd, b"\x18o")
+            annotation_resume.set()
+            wait(b"chat finished")
+            results = [m["content"] for m in sent[-1]["messages"] if m["role"] == "tool"]
+            assert results and all("review changed" in result for result in results), results
+            assert source.read_text() == original and not Path(str(source) + ".edits").exists()
     finally:
+        annotation_resume.set()
         release.set()
         hold.set()
         proc.kill()

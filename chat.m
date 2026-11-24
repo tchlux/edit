@@ -61,7 +61,12 @@ static NSString *slice(buffer *b, size_t pos, size_t len) {
 @property NSMutableArray<NSNumber *> *offsets, *sections, *styles;
 @property ChatTransfer *transfer;
 @property NSMutableData *pending;
-@property NSString *finish;
+@property NSString *finish, *annotationPath;
+@property NSRange annotationRange;
+@property size_t annotationPoint;
+@property unsigned long revision;
+@property unsigned reviewVersion;
+@property BOOL submitted;
 @property BOOL done;
 @property double retry, deadline;
 @end
@@ -96,6 +101,13 @@ void *chat_open(const char *data, size_t len) {
           ![archive[@"reasoning_effort"] isKindOfClass:NSString.class])
         return NULL;
       c.tools = archive[@"tools"];
+      for (id entry in c.tools)
+        if ([entry isKindOfClass:NSDictionary.class] &&
+            [entry[@"function"] isKindOfClass:NSDictionary.class] &&
+            [entry[@"function"][@"name"] isEqual:@"propose_annotations"]) {
+          c.annotationPath = @""; // A restored transcript has no live review snapshot.
+          c.submitted = YES;
+        }
       c.effort = archive[@"reasoning_effort"];
       c.messages = archive[@"messages"];
       c.model = string(archive[@"model"]);
@@ -279,10 +291,145 @@ static NSArray *tools(void) {
     tool(@"edit_help", @"Read Edit's built-in command and keybinding reference.", @{}, @[])
   ];
 }
-static NSString *execute(edit_state *e, NSDictionary *call) {
+void chat_bind_annotation(buffer *chat, const chat_buffer_info *source, size_t start, size_t end, size_t point) {
+  EditChat *c = state(chat);
+  c.annotationPath = @(source->name);
+  c.annotationRange = NSMakeRange(start, start == SIZE_MAX ? 0 : end - start);
+  c.annotationPoint = point;
+  c.revision = source->revision;
+  c.reviewVersion = source->review_version;
+  NSDictionary *str = @{@"type": @"string"};
+  NSDictionary *item = @{@"type": @"object", @"required": @[@"before_line", @"comment"],
+                         @"properties": @{@"before_line": @{@"type": @"integer", @"minimum": @1}, @"comment": str}};
+  NSMutableDictionary *props = [@{@"annotations": @{@"type": @"array", @"items": item}} mutableCopy];
+  props[@"comment_prefix"] = @{@"type": @"string", @"description": @"Optional comment delimiter for other file types or /// documentation."};
+  NSMutableArray *available = [NSMutableArray array];
+  if (start == SIZE_MAX) {
+    props[@"function_text"] = str;
+    [available addObject:tool(@"read_buffer", @"Read the source buffer. Optional start and length are UTF-8 bytes.",
+                              @{@"start": @{@"type": @"integer"}, @"length": @{@"type": @"integer"}}, @[])];
+  }
+  [available addObject:tool(@"propose_annotations", @"Suggest one batch of plain comments before scope-relative lines. "
+                             "Group text for the same line into one multiline comment.",
+                             props, @[@"annotations"])];
+  c.tools = available;
+}
+
+// Render complete comment lines using the source language's syntax.
+static NSString *comment_block(NSString *path, NSString *body, NSString *indent, NSString *newline, NSString *marker) {
+  NSString *ext = path.pathExtension.lowercaseString, *prefix = @"//", *suffix = @"";
+  if ([@[@"py", @"pyw", @"sh", @"bash", @"zsh", @"rb", @"pl", @"r", @"jl", @"yaml", @"yml", @"toml"] containsObject:ext] ||
+      [path.lastPathComponent isEqual:@"Makefile"]) prefix = @"#";
+  else if ([@[@"f", @"for", @"f90", @"f95", @"f03", @"f08"] containsObject:ext]) prefix = @"!";
+  else if ([@[@"sql", @"lua", @"hs", @"adb", @"ads"] containsObject:ext]) prefix = @"--";
+  else if ([@[@"el", @"lisp", @"scm", @"clj"] containsObject:ext]) prefix = @";;";
+  else if ([ext isEqual:@"css"]) prefix = @"/*";
+  else if ([@[@"md", @"html", @"xml"] containsObject:ext]) prefix = @"<!--";
+  else if (![@[@"c", @"h", @"cc", @"cpp", @"cxx", @"hpp", @"m", @"mm", @"swift", @"js", @"jsx", @"mjs", @"cjs",
+               @"ts", @"tsx", @"java", @"go", @"rs", @"cs", @"kt", @"kts", @"scala", @"zig", @"dart", @"proto"] containsObject:ext])
+    prefix = marker;
+  if ([prefix isEqual:@"//"] && [marker isEqual:@"///"]) prefix = marker;
+  if (![@[@"//", @"///", @"#", @"!", @"--", @";;", @";", @"%", @"'", @"/*", @"<!--"] containsObject:prefix]) return nil;
+  if ([prefix isEqual:@"/*"]) suffix = @" */";
+  if ([prefix isEqual:@"<!--"]) suffix = @" -->";
+  NSMutableString *block = [NSMutableString string];
+  for (NSString *line in [body componentsSeparatedByString:@"\n"]) {
+    if ([line rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound ||
+        [line rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound ||
+        [line hasSuffix:@"\\"] || ([suffix isEqual:@" */"] && [line containsString:@"*/"]) ||
+        ([suffix isEqual:@" -->"] && [line containsString:@"--"])) return nil;
+    [block appendFormat:@"%@%@ %@%@%@", indent, prefix, line, suffix, newline];
+  }
+  return block;
+}
+
+static NSString *annotation_call(EditChat *c, edit_state *e, NSString *fn, NSDictionary *a) {
+  if (c.submitted) return @"No pending annotation batch. Start chat-annotate for a new review.";
+  buffer *source = NULL;
+  chat_buffer_info info;
+  for (int i = 0;; i++) {
+    if (!chat_info(e, i, &info, &source)) return @"Annotation source closed.";
+    if ([c.annotationPath isEqual:@(info.name)]) break;
+  }
+  if (!info.writable || !info.suggested || info.revision != c.revision || info.review_version != c.reviewVersion)
+    return @"Source or review changed. Start chat-annotate again.";
+  NSRange scope = c.annotationRange;
+  if ([fn isEqual:@"read_buffer"] && scope.location == SIZE_MAX) {
+    for (NSString *key in @[@"start", @"length"])
+      if (a[key] && (![a[key] isKindOfClass:NSNumber.class] || [a[key] longLongValue] < 0))
+        return @"Invalid byte range.";
+    NSString *text = slice(source, [a[@"start"] unsignedLongLongValue], a[@"length"] ? [a[@"length"] unsignedLongLongValue] : SIZE_MAX);
+    return text ? text : @"Invalid UTF-8 byte range.";
+  }
+  if (![fn isEqual:@"propose_annotations"]) return @"Only annotation proposals can change this review.";
+  NSArray *batch = a[@"annotations"];
+  if (![batch isKindOfClass:NSArray.class]) return @"Expected an annotations array.";
+  if (!batch.count) { c.submitted = YES; return @"No annotations proposed."; }
+  if (scope.location == SIZE_MAX) {
+    // The model identifies the function. Verify its exact text at an occurrence containing point.
+    NSData *function = bytes(string(a[@"function_text"]));
+    if (!function.length) return @"Include the exact containing function in function_text.";
+    size_t point = c.annotationPoint;
+    size_t lo = point >= function.length ? point - function.length + 1 : 0;
+    size_t hi = point + MIN(info.length - point, function.length);
+    size_t len = hi - lo;
+    char *data = chat_slice(source, lo, &len);
+    if (!data) return @"Cannot read source.";
+    NSData *window = [NSData dataWithBytesNoCopy:data length:len freeWhenDone:YES];
+    scope = [window rangeOfData:function options:0 range:NSMakeRange(0, len)];
+    if (scope.location == NSNotFound) return @"function_text must match source and contain the original cursor.";
+    scope.location += lo;
+  }
+  NSString *text = slice(source, scope.location, scope.length);
+  if (!text) return @"Invalid UTF-8 scope.";
+  NSArray *lines = [text componentsSeparatedByString:@"\n"];
+  NSMutableDictionary *comments = [NSMutableDictionary dictionary];
+  for (id item in batch) {
+    if (![item isKindOfClass:NSDictionary.class]) return @"Invalid annotation.";
+    NSNumber *line = item[@"before_line"];
+    if (![line isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)line) == CFBooleanGetTypeID() ||
+        line.integerValue < 1 || line.doubleValue != line.integerValue || line.unsignedIntegerValue > lines.count)
+      return @"before_line is outside the annotation scope. No suggestions applied.";
+    NSString *body = string(item[@"comment"]);
+    if (![body stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length)
+      return @"Supply nonempty comment text.";
+    comments[line] = comments[line] ? [NSString stringWithFormat:@"%@\n%@", comments[line], body] : body;
+  }
+  NSMutableData *edits = [NSMutableData dataWithLength:batch.count * sizeof(chat_insertion)];
+  chat_insertion *items = edits.mutableBytes;
+  NSMutableArray *storage __attribute__((objc_precise_lifetime)) = [NSMutableArray array];
+  size_t pos = scope.location, n = 0;
+  for (NSUInteger i = 0; i < lines.count; i++) {
+    NSString *line = lines[i], *body = comments[@(i + 1)];
+    if (body) {
+      bool crlf = false;
+      size_t start = chat_line_anchor(source, pos, &crlf);
+      if (start == SIZE_MAX ||
+          ![line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length)
+        return @"Anchor must be a nonblank code line inside the scope. No suggestions applied.";
+      NSUInteger indent = [line rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@" \t"].invertedSet].location;
+      NSString *newline = crlf ? @"\r\n" : @"\n";
+      NSString *outside = slice(source, start, pos - start);
+      NSString *padding = [outside stringByAppendingString:[line substringToIndex:indent]];
+      NSString *block = comment_block(c.annotationPath, body, padding, newline, string(a[@"comment_prefix"]));
+      if (!block) return @"Cannot render these comment lines for this file. No suggestions applied.";
+      if (outside.length) block = [[block substringFromIndex:outside.length] stringByAppendingString:outside];
+      NSData *data = bytes(block);
+      [storage addObject:data];
+      items[n++] = (chat_insertion){pos, data.length, data.bytes};
+    }
+    pos += [line lengthOfBytesUsingEncoding:NSUTF8StringEncoding] + 1;
+  }
+  if (!chat_propose(e, source, items, (int)n)) return @"Could not stage annotations.";
+  c.submitted = YES;
+  return [NSString stringWithFormat:@"Staged %zu annotation(s) in Suggested Changes.", (size_t)batch.count];
+}
+
+static NSString *execute(EditChat *c, edit_state *e, NSDictionary *call) {
   NSString *fn = call[@"function"][@"name"];
   id a = json(bytes(call[@"function"][@"arguments"]));
   if (![a isKindOfClass:NSDictionary.class]) return @"Invalid tool arguments.";
+  if (c.annotationPath) return annotation_call(c, e, fn, a);
   if ([fn isEqual:@"edit_help"]) return @(chat_help());
   NSMutableString *list = [NSMutableString string];
   buffer *b = NULL, *target = NULL;
@@ -552,7 +699,7 @@ bool chat_tick(edit_state *e, buffer *b) {
       [m removeObjectForKey:@"partial"];
       for (NSDictionary *call in calls)
         [c.messages
-            addObject:[@{@"role" : @"tool", @"tool_call_id" : call[@"id"], @"content" : execute(e, call)}
+            addObject:[@{@"role" : @"tool", @"tool_call_id" : call[@"id"], @"content" : execute(c, e, call)}
                           mutableCopy]];
       if (calls.count) begin_round(c);
     }

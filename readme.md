@@ -183,10 +183,15 @@ uses the same Light endpoint as inline completion. Each new chat captures
 `~/.agents.md` as its system message. If the file is missing, Edit uses
 a short built-in prompt.
 
-From a source buffer, `M-x chat-annotate` starts a fresh chat and sends the
-cursor location and selected range. With no selection it asks the agent to
-annotate the innermost containing function. The prompt in `chat-annotate.inc`
-requests comment-only edits, including `WARNING:` lines before suspected bugs.
+From a saved source file, `M-x chat-annotate` starts or reuses Suggested Changes
+and opens a fresh chat with the cursor position and exact selection. With no
+selection, the agent reads the source and identifies the containing function.
+It proposes comments by line within that scope. Edit checks the anchors,
+formats the comment lines, and stages the batch as one undo step. A change to
+the source or review while the agent works invalidates the batch. From the
+source pane, `C-x C-s` saves the review to `.edits`, `C-c a` accepts it,
+and `C-c r` rejects it. The annotation instructions, including when to add a
+`WARNING:` comment, live in `chat-annotate.inc`.
 In terminals that send identical bytes for Enter and Shift+Enter, use
 `C-q C-j` to insert a line feed in the draft.
 

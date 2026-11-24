@@ -33,11 +33,17 @@ typedef struct {
     size_t point, mark;
     bool focused;
   } views[8];
+  unsigned long revision;
+  unsigned review_version;
   int panes;
-  bool writable, dirty;
+  bool writable, dirty, suggested;
 } chat_buffer_info;
 bool chat_info(edit_state *e, int index, chat_buffer_info *info, buffer **document);
 const char *chat_edit(edit_state *e, buffer *b, size_t pos, size_t remove, const char *text, size_t len);
+typedef struct { size_t pos, len; const char *text; } chat_insertion;
+size_t chat_line_anchor(buffer *source, size_t pos, bool *crlf);
+bool chat_propose(edit_state *e, buffer *source, const chat_insertion *items, int count);
+void chat_bind_annotation(buffer *chat, const chat_buffer_info *source, size_t start, size_t end, size_t point);
 const char *chat_create(edit_state *e, const char *name, const char *text, size_t len);
 const char *chat_help(void);
 const char *light_url(void);

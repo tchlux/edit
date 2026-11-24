@@ -4430,6 +4430,7 @@ static void sync_review(edit_state * e) {
   int source = active_pane(e)->buffer;
   bool focused = active_buffer(e)->kind == BUFFER_REVIEW;
   if (focused) source = active_buffer(e)->review_source;
+  if (active_buffer(e)->chat && review >= 0) source = e->buffers[review].review_source;
   if (source < 0 || source >= e->n_buffers || !e->buffers[source].suggested ||
       !e->buffers[source].comments_visible) {
     if (review < 0) return;
@@ -4465,8 +4466,8 @@ static void sync_review(edit_state * e) {
     if (e->panes[i].buffer == review) review_pane = i;
   }
   if (focused) review_pane = e->active_pane;
-  else doc_pane = e->active_pane;
-  if (review_pane < 0 && !focused) {
+  else if (active_pane(e)->buffer == source) doc_pane = e->active_pane;
+  if (review_pane < 0 && active_pane(e)->buffer == source) {
     int count = e->n_panes;
     split_pane(e, LAYOUT_COLS);
     if (count == e->n_panes) return;
@@ -7278,7 +7279,7 @@ static const char HELP_TEXT[] =
 #ifdef EDIT_COMPLETION
   "  chat-open / chat-new              open a right-hand chat / start another\n"
   "  chat-clear / chat-save-as         clear context / save at a chosen path\n"
-  "  chat-annotate                     annotate selection or containing function in a fresh chat\n"
+  "  chat-annotate                     suggest annotations for the selection or containing function\n"
   "  Enter / Shift+Enter / C-g         send draft / insert newline / stop chat generation\n"
   "  C-c p / C-c n                     previous / next chat section\n"
   "  C-c k                             kill chat without saving\n"
