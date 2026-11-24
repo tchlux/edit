@@ -171,6 +171,14 @@ with tempfile.TemporaryDirectory() as directory:
         os.write(fd, prompt + b"\r")
         if not live:
             wait(b"Reading the open document.")
+            # Leave a streaming chat, open the selector in the right pane, and return to the same stream.
+            os.write(fd, b"\x18b")
+            wait(b"opened example.c")
+            os.write(fd, b"\x18\x02")
+            frame = wait(b"buffers: k mark")
+            assert b"\x1b[34;1H\x1b[7mexample.c" in frame and b"\x1b[34;81H\x1b[7m*buffers*" in frame
+            os.write(fd, b"\x0e\r")
+            wait(b"opened chat-1.editchat")
             os.write(fd, b"\x03p")
             release.set()
             os.write(fd, b"\x1b>")
@@ -279,14 +287,22 @@ with tempfile.TemporaryDirectory() as directory:
             wait(b"chat-3.editchat")
             occupied = root / "chat-3.editchat"
             occupied.write_text("another window's chat")
-            os.write(fd, b"unsavable draft\x18k")
+            os.write(fd, b"unsavable draft\x18b\r")
+            wait(b"previous buffer still unsaved")
+            os.write(fd, b"\x18bchat-3.editchat\r")
+            assert b"unsavable draft" in wait(b"opened chat-3.editchat")
+            os.write(fd, b"\x18k")
             assert b"unsavable draft" in wait(b"save failed")
             os.write(fd, b"\x18\x02")
             wait(b"buffers: k mark")
             os.write(fd, b"\x1b>\x10kx")
             assert b"chat-3.editchat" in wait(b"1 still marked (could not close)")
-            os.write(fd, b"u\x18o")
-            wait(b"other pane")
+            os.write(fd, b"u\x07")
+            wait(b"cancel")
+            os.write(fd, b"\x18\x06new-file.c\r")
+            wait(b"new file new-file.c (previous buffer still unsaved)")
+            os.write(fd, b"\x18bchat-3.editchat\r")
+            assert b"unsavable draft" in wait(b"opened chat-3.editchat")
             os.write(fd, b"\x03k")
             wait(b"killed")
             os.write(fd, b"\x18\x02")
@@ -303,6 +319,12 @@ with tempfile.TemporaryDirectory() as directory:
             source.write_text(original)
             proc, fd = launch(source)
             wait(b"C-h help")
+            if not selected and not live:
+                (root / "neighbor.c").write_text("neighbor\n")
+                os.write(fd, b"\x183\x18o\x18\x06neighbor.c\r")
+                wait(b"opened neighbor.c")
+                os.write(fd, b"\x18o")
+                wait(b"other pane")
             if selected:
                 # Cross 128 open files in the fixture and exercise the old eight-slot boundary live.
                 background_files = 6 if live else 128
@@ -314,7 +336,22 @@ with tempfile.TemporaryDirectory() as directory:
                 os.write(fd, b"\x18\x06ratio.c\r")
                 wait(b"opened ratio.c")
             os.write(fd, b"\x0e\x01" + (b"\x05\x00\x01" if selected else b"") + b"\x1bxchat-annotate\r")
-            wait(b"chat finished", 210 if live else 10)
+            frame = wait(b"chat finished", 210 if live else 10)
+            if not selected and not live:
+                assert b"\x1b[34;1H\x1b[7mratio.c" in frame and b"\x1b[34;81H\x1b[7mchat-" in frame
+                assert b"\x1b[7m*Suggested Changes*" not in frame
+                # Interrupt the named prompt, select the hidden review in the same pane, then revisit chat.
+                os.write(fd, b"\x18b\x18\x02")
+                listed = wait(b"buffers: k mark")
+                assert b"\x1b[34;81H\x1b[7m*buffers*" in listed, listed[-5000:]
+                os.write(fd, b"\x1b>\x10\r")
+                frame = wait(b"opened *Suggested Changes*")
+                assert b"\x1b[34;1H\x1b[7mratio.c" in frame
+                assert b"\x1b[34;81H\x1b[7m*Suggested Changes*" in frame and b"WARNING:" in frame
+                os.write(fd, b"\x18bneighbor.c\r")
+                wait(b"opened neighbor.c")
+                os.write(fd, b"\x18bchat-\r")
+                wait(b"opened chat-")
             if live:
                 os.write(fd, b"\x18\x13")
                 wait(b"saved")
@@ -330,7 +367,7 @@ with tempfile.TemporaryDirectory() as directory:
                 scope = f"selected bytes [{start}, {end})" if selected else "innermost function containing the cursor"
                 assert str(source) in instruction and f"Cursor: byte {start} (line 2, column 1)" in instruction
                 assert scope in instruction and "WARNING:" in instruction
-            os.write(fd, b"\x18o\x18o\x18\x13")
+            os.write(fd, b"\x18o\x18\x13")
             wait(b"saved")
             sidecar = Path(str(source) + ".edits")
             assert source.read_text() == original and "WARNING:" in sidecar.read_text()
@@ -392,7 +429,7 @@ with tempfile.TemporaryDirectory() as directory:
         # Start review manually and leave an existing suggestion below the selected declaration.
         os.write(fd, b"\x03e\x1b>// prior review\r" + select_failure + b"\x1bxchat-annotate\r")
         wait(b"chat finished", 210 if live else 10)
-        os.write(fd, b"\x18o\x18o\x18\x13")
+        os.write(fd, b"\x18o\x18\x13")
         wait(b"saved")
         tracked = Path(str(source) + ".edits").read_bytes()
         proposed = re.search(rb"\nproposed (\d+)\n", tracked)
@@ -431,7 +468,7 @@ with tempfile.TemporaryDirectory() as directory:
             annotation_resume.clear()
             os.write(fd, select_failure + b"\x1bxchat-annotate\r")
             wait(b"chat running")
-            os.write(fd, b"\x18o\x18o\x03r\x18\x13")
+            os.write(fd, b"\x18o\x03r\x18\x13")
             wait(b"saved")
             os.write(fd, b"\x18o")
             annotation_resume.set()

@@ -118,9 +118,13 @@ inserted as one undoable edit.
 - `C-x b` switches immediately with one or two available buffers. With three or more,
   Enter accepts the highlighted default. Type a buffer name, a unique prefix, or
   a full path to choose another. Tab completes a unique match and `C-g` cancels.
-  The buffer table grows on demand, including beyond 128 open buffers.
+  A running chat continues in the background. If an autosave fails, switching
+  still succeeds and the edited buffer stays open. The buffer table grows
+  on demand, including beyond 128 open buffers.
 - `C-x k` kills the current virtual buffer.
-- `C-x C-b` shows session buffers. In the list, `k` marks a row with `D`,
+- `C-x C-b` shows session buffers in the current pane, including from the
+  switch prompt. Enter opens the selected buffer there. `C-g` returns to
+  the previous buffer. In the list, `k` marks a row with `D`,
   `u` removes its mark, and `x` kills the marked buffers. Modified file and chat
   buffers are saved as with `C-x k`. A buffer that fails to save stays marked.
 - `C-x C-s` saves.
@@ -188,8 +192,10 @@ uses the same Light endpoint as inline completion. Each new chat captures
 `~/.agents.md` as its system message. If the file is missing, Edit uses
 a short built-in prompt.
 
-From a saved source file, `M-x chat-annotate` starts or reuses Suggested Changes
-and opens a fresh chat with the cursor position and exact selection. With no
+From a saved source file, `M-x chat-annotate` tracks proposed edits and opens
+a fresh chat in an existing other pane, splitting only a single-pane layout.
+The source stays in place. Select `*Suggested Changes*` from the buffer list
+to inspect the review. The chat receives the cursor position and exact selection. With no
 selection, the agent reads the source and identifies the containing function.
 It proposes comments by line within that scope. Edit checks the anchors,
 formats the comment lines, and stages the batch as one undo step. A change to

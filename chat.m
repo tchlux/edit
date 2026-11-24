@@ -717,7 +717,7 @@ bool chat_tick(edit_state *e, int id_number) {
 int chat_command(edit_state *e, int command) {
   @autoreleasepool {
     buffer *b = (command == CHAT_NEW || command == CHAT_OPEN)
-                    ? chat_target(e, command == CHAT_NEW)
+                    ? chat_target(e, command == CHAT_NEW, -1)
                     : chat_active(e, command == CHAT_CLEAR || command == CHAT_SEND);
     if (!b) return 0;
     EditChat *c = state(b);

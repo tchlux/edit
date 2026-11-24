@@ -29,7 +29,7 @@ size_t chat_point(edit_state *e, buffer *b, size_t pos) {
   return p->cursor;
 }
 
-buffer *chat_target(edit_state *e, bool fresh) {
+buffer *chat_target(edit_state *e, bool fresh, int target) {
   buffer *b = active_buffer(e);
   if (!fresh && b->chat) return b;
   int id = -1;
@@ -45,7 +45,7 @@ buffer *chat_target(edit_state *e, bool fresh) {
         break;
       }
   }
-  bool split = !b->chat;
+  bool split = !b->chat && target < 0;
   if (id < 0 && !reserve_buffer_slot(e, e->n_buffers)) {
     set_status(e, "cannot allocate chat buffer");
     return NULL;
@@ -85,7 +85,11 @@ buffer *chat_target(edit_state *e, bool fresh) {
     new->spelling_off = true;
     new->cursor = buffer_len(new);
   }
-  save_pane_state(e);
+  if (target >= 0) {
+    save_pane_state(e);
+    e->active_pane = target;
+  }
+  leave_pane_buffer(e);
   b = &e->buffers[id];
   *active_pane(e) =
       (pane){.buffer = id, .cursor = b->cursor, .top = b->top, .wrap = 2, .preferred_col = SIZE_MAX};
@@ -281,20 +285,24 @@ static int cmd_chat_annotate(edit_state *e, int key) {
   bool already_tracking = source->suggested, was_visible = source->comments_visible;
   if (!already_tracking) cmd_suggested(e, 0);
   if (!source->suggested) return 0;
-  source->comments_visible = true;
-  render(e);
-  buffer *chat = chat_target(e, true);
+  int target = largest_other_pane(e);
+  for (int i = 0; i < e->n_panes; i++)
+    if (pane_buffer(e, &e->panes[i])->kind == BUFFER_REVIEW) target = i;
+  buffer *chat = chat_target(e, true, target);
   source = &e->buffers[source_id];
   if (!chat) {
     e->active_pane = source_pane;
-    char reason[STATUS_SIZE];
-    snprintf(reason, sizeof(reason), "%s", e->status);
     if (!already_tracking) review_clear(source);
     source->comments_visible = was_visible;
     e->review_expand_pending = false;
-    sync_review(e);
-    return set_status(e, "%s", reason), 0;
+    return 0;
   }
+  source->comments_visible = false;
+  e->review_expand_pending = false;
+  if (prepare_review(e, review_buffer(e), source_id) < 0) return set_status(e, "cannot allocate review buffer"), 0;
+  chat = active_buffer(e);
+  source = &e->buffers[source_id];
+  refresh_buffer_list(e);
 
   chat_buffer_info info;
   buffer *doc;

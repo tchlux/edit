@@ -2278,7 +2278,7 @@ case "$(cat "$tmp.head")" in *alpha*) ;; *) exit 1;; esac
 python3 ./tui_view.py 5:120 "^x^b^x^f$dir/gamma
 " "$dir/a" > "$out"
 sed -n '1p' "$out" > "$tmp.head"
-case "$(cat "$tmp.head")" in *alpha*gamma*) ;; *) exit 1;; esac
+case "$(cat "$tmp.head")" in *gamma*) ;; *) exit 1;; esac
 
 printf 'gamut\n' > "$dir/gamut"
 python3 ./tui_view.py 5:120 "^x^b^x^f$dir/ga<tab>" "$dir/a" > "$out"

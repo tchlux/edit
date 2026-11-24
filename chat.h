@@ -18,7 +18,7 @@ int chat_command(edit_state *e, int command);
 enum { CHAT_OPEN, CHAT_NEW, CHAT_CLEAR, CHAT_SEND, CHAT_PREV = 'p', CHAT_NEXT = 'n' };
 
 // Editor operations used by the agent and transcript.
-buffer *chat_target(edit_state *e, bool fresh);
+buffer *chat_target(edit_state *e, bool fresh, int target);
 buffer *chat_document(edit_state *e, int id);
 void *chat_handle(buffer *b);
 char *chat_slice(buffer *b, size_t start, size_t *len);

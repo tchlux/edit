@@ -229,7 +229,7 @@ typedef struct {
   size_t wrap_end; // C-e can place point on the earlier side of a wrap boundary.
   size_t mark;
   int recenter; // 0: normal, 1-3: C-l cycle, -1: keep the recentered viewport
-  int help_return_buffer;
+  int return_buffer;
   bool mark_active;
   bool mouse_mark;
   int wrap; // 0: overflow, 1: characters, 2: words
@@ -1837,6 +1837,29 @@ static int list_buffer(edit_state * e) {
   return -1;
 }
 
+static int review_buffer(edit_state *e) {
+  for (int i = 0; i < e->n_buffers; i++)
+    if (e->buffers[i].kind == BUFFER_REVIEW) return i;
+  return -1;
+}
+
+// Pair the selectable review with its source independently of showing a pane.
+static int prepare_review(edit_state *e, int id, int source) {
+  if (id < 0) {
+    id = e->n_buffers;
+    if (!reserve_buffer_slot(e, id) ||
+        buffer_blank_kind(&e->buffers[id], "*Suggested Changes*", BUFFER_REVIEW)) return -1;
+    e->buffers[id].review_source = -1;
+    e->n_buffers++;
+  }
+  buffer *b = &e->buffers[id];
+  if (b->review_source != source) {
+    b->review_source = source;
+    b->review_selected = -1;
+  }
+  return id;
+}
+
 static int find_buffer(edit_state * e) {
   for (int i = 0; i < e->n_buffers; i++)
     if (e->buffers[i].kind == BUFFER_FIND) return i;
@@ -1877,7 +1900,7 @@ static bool buffer_visible_elsewhere(edit_state * e, int buffer) {
 }
 
 static int next_hidden_buffer(edit_state * e, int from) {
-  for (int step = 1; step <= e->n_buffers; step++) {
+  for (int step = 1; step < e->n_buffers; step++) {
     int i = (from + step) % e->n_buffers;
     if (e->buffers[i].kind != BUFFER_LIST && ! buffer_visible_elsewhere(e, i))
       return i;
@@ -1923,24 +1946,55 @@ static int ensure_scratch(edit_state * e) {
   return buffer_scratch(&e->buffers[e->n_buffers]) == 0 ? e->n_buffers++ : -1;
 }
 
+// A failed autosave leaves the outgoing buffer dirty and available to revisit.
+static const char *navigation_save(edit_state *e) {
+  buffer *b = active_buffer(e);
+#ifdef EDIT_COMPLETION
+  if (b->chat && chat_busy(b->chat)) return "";
+#endif
+  return save_modified_file(e, b) ? " (previous buffer still unsaved)" : "";
+}
+
+static void leave_pane_buffer(edit_state *e) {
+  buffer *b = active_buffer(e);
+  save_pane_state(e);
+  if (b->kind == BUFFER_REVIEW && b->review_source >= 0 &&
+      !buffer_visible_elsewhere(e, active_pane(e)->buffer))
+    e->buffers[b->review_source].comments_visible = false;
+}
+
 static int switch_to_buffer(edit_state * e, int i) {
   if (i < 0 || i >= e->n_buffers) return set_status(e, "no buffer"), 0;
-  if (save_modified_file(e, active_buffer(e)) != 0) return 0;
-  save_pane_state(e);
+  const char *unsaved = navigation_save(e);
   if (buffer_changed(&e->buffers[i]) && reload_buffer(&e->buffers[i]) != 0)
     return set_status(e, "open failed"), 0;
-  if (e->buffers[i].kind == BUFFER_HELP && active_buffer(e)->kind != BUFFER_HELP)
-    active_pane(e)->help_return_buffer = active_pane(e)->buffer;
+  if (e->buffers[i].kind == BUFFER_REVIEW) {
+    int origin = active_buffer(e)->kind == BUFFER_LIST ? active_pane(e)->return_buffer : active_pane(e)->buffer;
+    int owner = e->buffers[i].review_source;
+    if (origin >= 0 && origin < e->n_buffers && e->buffers[origin].suggested) owner = origin;
+    if (owner < 0 || !e->buffers[owner].suggested) {
+      for (owner = 0; owner < e->n_buffers && !e->buffers[owner].suggested; owner++) {}
+      if (owner == e->n_buffers) return set_status(e, "no active suggested changes"), 0;
+    }
+    prepare_review(e, i, owner);
+    e->buffers[owner].comments_visible = true;
+  }
+  if (active_pane(e)->buffer != i) leave_pane_buffer(e);
+  if (e->buffers[i].kind == BUFFER_HELP && active_buffer(e)->kind != BUFFER_HELP && active_buffer(e)->kind != BUFFER_LIST)
+    active_pane(e)->return_buffer = active_pane(e)->buffer;
+  if (active_buffer(e)->kind == BUFFER_LIST || active_buffer(e)->chat)
+    active_pane(e)->wrap = default_wrap(e->buffers[i].path);
   active_pane(e)->buffer = i;
   active_pane(e)->cursor = e->buffers[i].cursor;
   if (e->buffers[i].chat) active_pane(e)->wrap = 2;
+  if (e->buffers[i].kind == BUFFER_REVIEW) active_pane(e)->wrap = 1;
   active_pane(e)->top = e->buffers[i].top;
   active_pane(e)->left_col = 0;
   active_pane(e)->preferred_col = SIZE_MAX;
   active_pane(e)->mark_active = false;
   if (e->buffers[i].kind == BUFFER_FILE) recent_save(e->buffers[i].path);
   refresh_buffer_list(e);
-  set_status(e, "opened %s", file_name(e->buffers[i].path));
+  set_status(e, "opened %s%s", file_name(e->buffers[i].path), unsaved);
   return 0;
 }
 
@@ -1948,13 +2002,13 @@ static int switch_to_path(edit_state * e, const char * path) {
   int i = path_buffer(e, path);
   if (i >= 0) return switch_to_buffer(e, i);
   if (!reserve_buffer_slot(e, e->n_buffers)) return set_status(e, "cannot allocate buffer"), 0;
-  if (save_modified_file(e, active_buffer(e)) != 0) return 0;
-  save_pane_state(e);
+  const char *unsaved = navigation_save(e);
   bool exists = access(path, F_OK) == 0;
   if (buffer_load(&e->buffers[e->n_buffers], path) != 0)
     return set_status(e, "open failed"), 0;
   i = e->n_buffers++;
   int resumed = buffer_resume_edits(&e->buffers[i]);
+  leave_pane_buffer(e);
   active_pane(e)->buffer = i;
   active_pane(e)->wrap = e->buffers[i].chat ? 2 : default_wrap(path);
   active_pane(e)->cursor = e->buffers[i].cursor;
@@ -1966,7 +2020,7 @@ static int switch_to_path(edit_state * e, const char * path) {
   refresh_buffer_list(e);
   if (resumed == 1) set_status(e, "edits conflict: source changed");
   else if (resumed == 2) set_status(e, "resumed suggested changes");
-  else set_status(e, "%s %s", exists ? "opened" : "new file", file_name(path));
+  else set_status(e, "%s %s%s", exists ? "opened" : "new file", file_name(path), unsaved);
   return 0;
 }
 
@@ -4468,11 +4522,8 @@ static int build_review(buffer * b, review_row ** rows) {
 
 static int buffer_replace_text(buffer * b, const char * text, size_t len);
 
-// Keep one generated review buffer paired with its document, using normal panes.
 static void sync_review(edit_state * e) {
-  int review = -1;
-  for (int i = 0; i < e->n_buffers; i++)
-    if (e->buffers[i].kind == BUFFER_REVIEW) review = i;
+  int review = review_buffer(e);
   int source = active_pane(e)->buffer;
   bool focused = active_buffer(e)->kind == BUFFER_REVIEW;
   if (focused) source = active_buffer(e)->review_source;
@@ -4495,18 +4546,9 @@ static void sync_review(edit_state * e) {
     }
     return;
   }
-  if (review < 0) {
-    if (!reserve_buffer_slot(e, e->n_buffers)) return;
-    review = e->n_buffers;
-    if (buffer_blank_kind(&e->buffers[review], "*Suggested Changes*", BUFFER_REVIEW) != 0) return;
-    e->n_buffers++;
-    e->buffers[review].review_selected = -1;
-  }
-  buffer * doc = &e->buffers[source];
-  buffer * b = &e->buffers[review];
-  bool changed_source = b->review_source != source;
-  if (changed_source) b->review_selected = -1;
-  b->review_source = source;
+  review = prepare_review(e, review, source);
+  if (review < 0) return;
+  buffer *doc = &e->buffers[source], *b = &e->buffers[review];
   int doc_pane = -1, review_pane = -1;
   for (int i = 0; i < e->n_panes; i++) {
     if (e->panes[i].buffer == source) doc_pane = i;
@@ -4522,7 +4564,7 @@ static void sync_review(edit_state * e) {
     review_pane = doc_pane + 1;
     e->panes[review_pane] = (pane){.buffer = review, .wrap = 1, .preferred_col = SIZE_MAX};
   }
-  bool rebuilt = changed_source || !b->n_review || b->review_version != doc->review_version;
+  bool rebuilt = b->review_selected < 0 || !b->n_review || b->review_version != doc->review_version;
   if (rebuilt) {
     review_row * rows = NULL;
     int count = build_review(doc, &rows);
@@ -6757,8 +6799,8 @@ static void remove_buffer(edit_state *e, int dead, int next) {
   e->n_buffers--;
   memset(&e->buffers[e->n_buffers], 0, sizeof(buffer));
   for (int i = 0; i < e->n_panes; i++) {
-    if (e->panes[i].help_return_buffer == dead) e->panes[i].help_return_buffer = next;
-    if (e->panes[i].help_return_buffer > dead) e->panes[i].help_return_buffer--;
+    if (e->panes[i].return_buffer == dead) e->panes[i].return_buffer = next;
+    if (e->panes[i].return_buffer > dead) e->panes[i].return_buffer--;
     if (e->panes[i].buffer > dead) e->panes[i].buffer--;
   }
 }
@@ -6851,39 +6893,25 @@ static int buffer_list_key(edit_state *e, int key) {
 }
 
 static int cmd_buffer_list(edit_state * e, int key) {
-  int target = -1;
-  (void) key;
-  save_pane_state(e);
-  if (e->n_panes == 1) {
-    int old = e->n_panes;
-    split_pane(e, LAYOUT_COLS);
-    if (e->n_panes == old) return 0;
-    target = e->active_pane + 1;
-  } else {
-    int list = list_buffer(e);
-    for (int i = 0; i < e->n_panes; i++)
-      if (e->panes[i].buffer == list) target = i;
-    if (target < 0)
-      for (int i = 0; i < e->n_panes; i++)
-        if (i != e->active_pane) {
-          target = i;
-          break;
-        }
-  }
-  if (target < 0) return set_status(e, "cannot show buffers"), 0;
+  (void)key;
   int list = list_buffer(e);
   if (list < 0) {
     if (!reserve_buffer_slot(e, e->n_buffers)) return set_status(e, "cannot allocate buffer"), 0;
-    list = e->n_buffers++;
+    list = e->n_buffers;
+    if (buffer_blank_kind(&e->buffers[list], "*buffers*", BUFFER_LIST)) return set_status(e, "cannot open buffer list"), 0;
+    e->n_buffers++;
   }
-  buffer_set_text(&e->buffers[list], "*buffers*", BUFFER_LIST, "");
   refresh_buffer_list(e);
-  e->panes[target].buffer = list;
-  e->panes[target].cursor = 0;
-  e->panes[target].top = 0;
-  e->panes[target].preferred_col = SIZE_MAX;
-  e->panes[target].mark_active = false;
-  e->active_pane = target;
+  pane *p = active_pane(e);
+  if (p->buffer != list) {
+    leave_pane_buffer(e);
+    if (active_buffer(e)->kind != BUFFER_HELP) p->return_buffer = p->buffer;
+    p->buffer = list;
+    p->wrap = 0;
+    p->cursor = p->top = p->left_col = 0;
+    p->preferred_col = SIZE_MAX;
+    p->mark_active = p->mouse_mark = false;
+  }
   set_status(e, "buffers: k mark, u unmark, x execute");
   return 0;
 }
@@ -7143,10 +7171,11 @@ static int cmd_cancel(edit_state * e, int key) {
     set_status(e, "cancel");
     return 0;
   }
-  if (active_buffer(e)->kind == BUFFER_HELP) {
+  if (active_buffer(e)->kind == BUFFER_HELP || active_buffer(e)->kind == BUFFER_LIST) {
     e->find_mkdir_prompt = false;
-    int previous = active_pane(e)->help_return_buffer;
-    if (e->buffers[previous].kind == BUFFER_HELP) previous = ensure_scratch(e);
+    int previous = active_pane(e)->return_buffer;
+    if (previous < 0 || previous >= e->n_buffers || e->buffers[previous].kind == BUFFER_HELP ||
+        e->buffers[previous].kind == BUFFER_LIST) previous = ensure_scratch(e);
     switch_to_buffer(e, previous);
   }
   if (e->find_mkdir_prompt) {
@@ -7443,7 +7472,7 @@ static int cmd_help(edit_state * e, int key) {
   }
   if (buffer_set_text(&e->buffers[h], "*help*", BUFFER_HELP, HELP_TEXT) != 0)
     return set_status(e, "help failed"), 0;
-  if (active_pane(e)->buffer != h) active_pane(e)->help_return_buffer = active_pane(e)->buffer;
+  if (active_pane(e)->buffer != h && active_buffer(e)->kind != BUFFER_LIST) active_pane(e)->return_buffer = active_pane(e)->buffer;
   save_pane_state(e);
   active_pane(e)->buffer = h;
   active_pane(e)->cursor = 0;
@@ -8159,13 +8188,31 @@ static int replace_dispatch(edit_state * e, int key) {
 }
 
 static int dispatch_key(edit_state * e, int key) {
+  // The selector shortcut also works while the message area is accepting input.
+  prompt_slot s;
+  bool modal = active_prompt_slot(e, &s) || e->find_prompt || e->find_mkdir_prompt ||
+               e->replace_phase || (e->spell.choosing && !e->spell.native);
+  if (modal && e->prefix == KEY_CTRL('x') && key == KEY_CTRL('b')) {
+    if (e->spell.choosing) spell_cancel(e);
+    e->switch_default = -1;
+    e->find_mkdir_prompt = false;
+    e->footer[0] = 0;
+    cmd_cancel(e, 0);
+    return cmd_buffer_list(e, key);
+  }
+  if (modal && (!e->find_prompt || e->find_mkdir_prompt) && !(e->spell.choosing && !e->spell.native)) {
+    if (!e->prefix && key == KEY_CTRL('x')) {
+      e->prefix = key;
+      return 0;
+    }
+    if (e->prefix == KEY_CTRL('x')) e->prefix = 0;
+  }
   if (e->spell.choosing && !e->spell.native) return spell_choice_key(e, key);
   sync_review(e);
   bool shifted_enter = key == KEY_SHIFT_ENTER;
   if (shifted_enter) key = KEY_ENTER;
   int keys[2] = {key, 0};
   int n_keys = 1;
-  prompt_slot s;
   if (key == KEY_ENTER && e->prompt_overflow && active_prompt_slot(e, &s) &&
       e->prompt_overflow == s.text)
     return set_footer(e, "input too long; edit or cancel"), 0;
