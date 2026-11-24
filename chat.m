@@ -629,8 +629,9 @@ static NSString *consume(EditChat *c, NSData *data) {
   return nil;
 }
 
-bool chat_tick(edit_state *e, buffer *b) {
+bool chat_tick(edit_state *e, int id_number) {
   @autoreleasepool {
+    buffer *b = chat_document(e, id_number);
     EditChat *c = state(b);
     if (c.retry && NSProcessInfo.processInfo.systemUptime >= c.retry) request(c);
     ChatTransfer *t = c.transfer;
@@ -701,7 +702,10 @@ bool chat_tick(edit_state *e, buffer *b) {
         [c.messages
             addObject:[@{@"role" : @"tool", @"tool_call_id" : call[@"id"], @"content" : execute(c, e, call)}
                           mutableCopy]];
-      if (calls.count) begin_round(c);
+      if (calls.count) {
+        b = chat_document(e, id_number); // A create_buffer call may have grown the table.
+        begin_round(c);
+      }
     }
     display(e, b, from, true);
     if (!chat_busy(chat_handle(b)))

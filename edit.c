@@ -323,7 +323,9 @@ typedef struct {
 } spell_state;
 
 struct edit_state {
-  buffer buffers[8];
+  buffer initial_buffers[2];
+  buffer *buffers;
+  size_t buffer_capacity;
   pane panes[PANE_MAX];
   layout_node layout_nodes[LAYOUT_MAX];
   int n_buffers;
@@ -446,6 +448,8 @@ static int default_wrap(const char * path) {
 
 static void init_state(edit_state * e) {
   memset(e, 0, sizeof(*e));
+  e->buffers = e->initial_buffers;
+  e->buffer_capacity = sizeof(e->initial_buffers) / sizeof(buffer);
   setlocale(LC_CTYPE, "");
   e->layout_nodes[0] = (layout_node){LAYOUT_LEAF, 0, -1, -1};
   e->n_layout_nodes = 1;
@@ -457,6 +461,23 @@ static void init_state(edit_state * e) {
   e->batch_arrows = getenv("EDIT_BATCH_ARROWS") != NULL;
   e->spell.input = e->spell.output = e->spell.pending = -1;
   e->spell.preview_pane = -1;
+}
+
+// Growing the table can move its records. Keep buffer indices across calls that open buffers.
+static bool reserve_buffer_slot(edit_state *e, int index) {
+  size_t count = (size_t)index + 1;
+  if (count <= e->buffer_capacity) return true;
+  size_t cap = e->buffer_capacity * 2;
+  if (cap < count) cap = count;
+  if (cap > INT_MAX || cap > SIZE_MAX / sizeof(buffer)) return false;
+  buffer *more = calloc(cap, sizeof(buffer));
+  if (!more) return false;
+  memcpy(more, e->buffers, e->buffer_capacity * sizeof(buffer));
+  if (e->buffers != e->initial_buffers) free(e->buffers);
+  else memset(e->initial_buffers, 0, sizeof(e->initial_buffers));
+  e->buffers = more;
+  e->buffer_capacity = cap;
+  return true;
 }
 
 static char * _dup(const char * s) {
@@ -642,7 +663,11 @@ static void buffers_free(edit_state * e) {
   }
   for (int i = 0; i < e->spell.n_choices; i++) free(e->spell.choices[i]);
   e->spell.n_choices = 0;
-  for (int i = 0; i < 8; i++) buffer_free(&e->buffers[i]);
+  for (size_t i = 0; i < e->buffer_capacity; i++) buffer_free(&e->buffers[i]);
+  if (e->buffers != e->initial_buffers) free(e->buffers);
+  e->buffers = e->initial_buffers;
+  e->buffer_capacity = sizeof(e->initial_buffers) / sizeof(buffer);
+  e->n_buffers = 0;
 }
 
 static int buffer_save_source(buffer * b) {
@@ -1889,7 +1914,7 @@ static int reload_buffer(buffer * b) {
 static int ensure_scratch(edit_state * e) {
   for (int i = 0; i < e->n_buffers; i++)
     if (e->buffers[i].kind == BUFFER_SCRATCH) return i;
-  if (e->n_buffers >= 8) return -1;
+  if (!reserve_buffer_slot(e, e->n_buffers)) return -1;
   return buffer_scratch(&e->buffers[e->n_buffers]) == 0 ? e->n_buffers++ : -1;
 }
 
@@ -1917,7 +1942,7 @@ static int switch_to_buffer(edit_state * e, int i) {
 static int switch_to_path(edit_state * e, const char * path) {
   int i = path_buffer(e, path);
   if (i >= 0) return switch_to_buffer(e, i);
-  if (e->n_buffers >= 8) return set_status(e, "too many buffers"), 0;
+  if (!reserve_buffer_slot(e, e->n_buffers)) return set_status(e, "cannot allocate buffer"), 0;
   if (save_current_file(e) != 0) return 0;
   save_pane_state(e);
   bool exists = access(path, F_OK) == 0;
@@ -2090,7 +2115,7 @@ static int session_buffer(FILE * f, bool writing, buffer * b) {
     if (session_blob(f, writing, &c->text, &n)) return -1;
   }
   SESSION_FIELD(b->review_source); SESSION_FIELD(b->review_selected);
-  if (b->kind == BUFFER_REVIEW && (b->review_source < -1 || b->review_source >= 8)) return -1;
+  if (b->kind == BUFFER_REVIEW && b->review_source < -1) return -1;
   count = b->n_review;
   SESSION_FIELD(count);
   if (count < 0 || count > INT_MAX / (int)sizeof(review_row)) return -1;
@@ -2117,7 +2142,7 @@ static int session_state(FILE * f, bool writing, edit_state * e, char * cwd) {
   if (memcmp(magic, "EDIT-SESSION-1", 15)) return -1;
   if (session_bytes(f, writing, cwd, PATH_SIZE) || !memchr(cwd, 0, PATH_SIZE)) return -1;
   SESSION_FIELD(e->n_buffers); SESSION_FIELD(e->n_panes); SESSION_FIELD(e->n_layout_nodes);
-  if (e->n_buffers < 1 || e->n_buffers > 8 || e->n_panes < 1 || e->n_panes > PANE_MAX ||
+  if (e->n_buffers < 1 || e->n_panes < 1 || e->n_panes > PANE_MAX ||
       e->n_layout_nodes < 1 || e->n_layout_nodes > LAYOUT_MAX) return -1;
   SESSION_FIELD(e->active_pane); SESSION_FIELD(e->layout); SESSION_FIELD(e->layout_root);
   SESSION_FIELD(e->tab_width); SESSION_FIELD(e->find_home);
@@ -2126,7 +2151,9 @@ static int session_state(FILE * f, bool writing, edit_state * e, char * cwd) {
   if (e->active_pane < 0 || e->active_pane >= e->n_panes || e->tab_width < 1 ||
       e->layout_root < 0 || e->layout_root >= e->n_layout_nodes ||
       e->search_len >= sizeof(e->search) || e->search[e->search_len]) return -1;
-  for (int i = 0; i < e->n_buffers; i++) if (session_buffer(f, writing, &e->buffers[i])) return -1;
+  for (int i = 0; i < e->n_buffers; i++) {
+    if ((!writing && !reserve_buffer_slot(e, i)) || session_buffer(f, writing, &e->buffers[i])) return -1;
+  }
   for (int i = 0; i < e->n_buffers; i++)
     if (e->buffers[i].kind == BUFFER_REVIEW && e->buffers[i].review_source >= e->n_buffers) return -1;
   SESSION_FIELD(e->n_kills); SESSION_FIELD(e->kill_head);
@@ -2197,6 +2224,7 @@ static int session_restore(edit_state * e) {
         st.st_size != b->disk_size || st.st_mtime != b->disk_mtime)) b->dirty = true;
   }
   *e = saved;
+  if (saved.buffers == saved.initial_buffers) e->buffers = e->initial_buffers;
   return 1;
 }
 
@@ -2419,7 +2447,7 @@ static int find_label_width(const char * line) {
 static int show_find_completions(edit_state * e, output * paths) {
   int bnum = find_buffer(e);
   if (bnum < 0) {
-    if (e->n_buffers >= 8) return set_status(e, "too many buffers"), 0;
+    if (!reserve_buffer_slot(e, e->n_buffers)) return set_status(e, "cannot allocate buffer"), 0;
     bnum = e->n_buffers++;
   }
   // Keep full paths for selection, but display only the sorted names.
@@ -4450,9 +4478,10 @@ static void sync_review(edit_state * e) {
     return;
   }
   if (review < 0) {
-    if (e->n_buffers >= 8) return;
-    review = e->n_buffers++;
+    if (!reserve_buffer_slot(e, e->n_buffers)) return;
+    review = e->n_buffers;
     if (buffer_blank_kind(&e->buffers[review], "*Suggested Changes*", BUFFER_REVIEW) != 0) return;
+    e->n_buffers++;
     e->buffers[review].review_selected = -1;
   }
   buffer * doc = &e->buffers[source];
@@ -6504,7 +6533,7 @@ static int shell_capture(edit_state * e, const char * dir, const char * cmd, out
 static int show_run_buffer(edit_state * e, const char * text) {
   int r = run_buffer(e);
   if (r < 0) {
-    if (e->n_buffers >= 8) return set_status(e, "too many buffers"), 0;
+    if (!reserve_buffer_slot(e, e->n_buffers)) return set_status(e, "cannot allocate buffer"), 0;
     r = e->n_buffers++;
   }
   if (buffer_set_text(&e->buffers[r], "*run*", BUFFER_RUN, text) != 0)
@@ -6794,7 +6823,7 @@ static int cmd_buffer_list(edit_state * e, int key) {
   if (target < 0) return set_status(e, "cannot show buffers"), 0;
   int list = list_buffer(e);
   if (list < 0) {
-    if (e->n_buffers >= 8) return set_status(e, "too many buffers"), 0;
+    if (!reserve_buffer_slot(e, e->n_buffers)) return set_status(e, "cannot allocate buffer"), 0;
     list = e->n_buffers++;
   }
   buffer_set_text(&e->buffers[list], "*buffers*", BUFFER_LIST, "");
@@ -7304,7 +7333,7 @@ static int cmd_help(edit_state * e, int key) {
   replace_clear(e);
   e->footer[0] = '\0';
   if (h < 0) {
-    if (e->n_buffers >= 8) return set_status(e, "too many buffers"), 0;
+    if (!reserve_buffer_slot(e, e->n_buffers)) return set_status(e, "cannot allocate buffer"), 0;
     h = e->n_buffers++;
   }
   if (buffer_set_text(&e->buffers[h], "*help*", BUFFER_HELP, HELP_TEXT) != 0)
@@ -7509,7 +7538,7 @@ static void spell_show_choices(edit_state * e) {
     }
     int preview = -1;
     for (int i = 0; i < e->n_buffers; i++) if (e->buffers[i].kind == BUFFER_SPELL) preview = i;
-    if (e->rows < 5 || e->n_panes >= PANE_MAX || (preview < 0 && e->n_buffers >= 8)) {
+    if (e->rows < 5 || e->n_panes >= PANE_MAX || (preview < 0 && !reserve_buffer_slot(e, e->n_buffers))) {
       spell_cancel(e);
       set_status(e, "not enough room for spelling preview"); return;
     }
@@ -8204,7 +8233,7 @@ static int tui(const char * path) {
 #ifdef EDIT_COMPLETION
     bool chatting = false;
     for (int i = 0; i < e.n_buffers; i++)
-      if (e.buffers[i].chat && chat_tick(&e, &e.buffers[i])) chatting = true;
+      if (e.buffers[i].chat && chat_tick(&e, i)) chatting = true;
 #endif
     buffer * edited = active_buffer(&e);
     if (active_pane(&e)->cursor < edited->spelling_start || active_pane(&e)->cursor > edited->spelling_end)

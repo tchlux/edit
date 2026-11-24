@@ -1,4 +1,5 @@
 // Edit-side chat operations. Included inside edit.c to use its normal edit and pane paths.
+buffer *chat_document(edit_state *e, int id) { return &e->buffers[id]; }
 void *chat_handle(buffer *b) { return b->chat; }
 size_t chat_draft(buffer *b) { return b->chat_start; }
 const char *chat_help(void) { return HELP_TEXT; }
@@ -44,11 +45,11 @@ buffer *chat_target(edit_state *e, bool fresh) {
         break;
       }
   }
-  if (id < 0 && e->n_buffers == 8) {
-    set_status(e, "too many buffers");
+  bool split = !b->chat;
+  if (id < 0 && !reserve_buffer_slot(e, e->n_buffers)) {
+    set_status(e, "cannot allocate chat buffer");
     return NULL;
   }
-  bool split = !b->chat;
   if (split) {
     int count = e->n_panes;
     split_pane(e, LAYOUT_COLS);
@@ -156,7 +157,7 @@ const char *chat_create(edit_state *e, const char *name, const char *text, size_
   if (path_absolute(file_name(name), local, sizeof(local)) || strcmp(local, path))
     return "Use a new filename in the editor's working directory.";
   if (!lstat(path, &st) || errno != ENOENT || path_buffer(e, path) >= 0) return "Name already exists.";
-  if (e->n_buffers >= 8) return "Buffer list is full.";
+  if (!reserve_buffer_slot(e, e->n_buffers)) return "Cannot allocate buffer.";
   buffer *b = &e->buffers[e->n_buffers];
   if (buffer_blank(b, path)) return "Allocation failed.";
   e->n_buffers++;
@@ -276,16 +277,28 @@ static int cmd_chat_annotate(edit_state *e, int key) {
   size_t point = p->cursor, start = SIZE_MAX, end = 0, line, column;
   bool selected = region_range(p, &start, &end);
   pos_line_col(source, point, &line, &column);
-  if (!source->suggested) cmd_suggested(e, 0);
+  int source_id = p->buffer, source_pane = e->active_pane;
+  bool already_tracking = source->suggested, was_visible = source->comments_visible;
+  if (!already_tracking) cmd_suggested(e, 0);
   if (!source->suggested) return 0;
   source->comments_visible = true;
   render(e);
   buffer *chat = chat_target(e, true);
-  if (!chat) return 0;
+  source = &e->buffers[source_id];
+  if (!chat) {
+    e->active_pane = source_pane;
+    char reason[STATUS_SIZE];
+    snprintf(reason, sizeof(reason), "%s", e->status);
+    if (!already_tracking) review_clear(source);
+    source->comments_visible = was_visible;
+    e->review_expand_pending = false;
+    sync_review(e);
+    return set_status(e, "%s", reason), 0;
+  }
 
   chat_buffer_info info;
   buffer *doc;
-  chat_info(e, (int)(source - e->buffers), &info, &doc);
+  chat_info(e, source_id, &info, &doc);
   chat_bind_annotation(chat, &info, start, end, point);
   output prompt = {0};
   out_f(&prompt, "%s\nBuffer: %s\nCursor: byte %zu (line %zu, column %zu)\nScope: ",

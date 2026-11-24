@@ -296,6 +296,15 @@ with tempfile.TemporaryDirectory() as directory:
             source.write_text(original)
             proc, fd = launch(source)
             wait(b"C-h help")
+            if selected:
+                # Seven open files previously left just one slot for both review and chat.
+                for index in range(6):
+                    name = f"keep-{index}.c"
+                    (root / name).write_text(f"// open file {index}\n")
+                    os.write(fd, b"\x18\x06" + name.encode() + b"\r")
+                    wait(f"opened {name}".encode())
+                os.write(fd, b"\x18\x06ratio.c\r")
+                wait(b"opened ratio.c")
             os.write(fd, b"\x0e\x01" + (b"\x05\x00\x01" if selected else b"") + b"\x1bxchat-annotate\r")
             wait(b"chat finished", 210 if live else 10)
             if live:
@@ -317,6 +326,14 @@ with tempfile.TemporaryDirectory() as directory:
             wait(b"saved")
             sidecar = Path(str(source) + ".edits")
             assert source.read_text() == original and "WARNING:" in sidecar.read_text()
+            if selected:
+                # Restore the nine-buffer session with the source, review and fresh chat still open.
+                proc.send_signal(signal.SIGTERM)
+                wait(b"\x1b[?1049l")
+                assert proc.wait(timeout=5) == 0
+                os.close(fd)
+                proc, fd = launch(None)
+                wait(b"session restored")
             if not live and not selected:
                 assert b"changes 2\n" in sidecar.read_bytes()
                 assert "Integer division truncates toward zero.\n    // WARNING:" in sidecar.read_text()
@@ -337,6 +354,9 @@ with tempfile.TemporaryDirectory() as directory:
             assert warning < annotated.index("return x / y;"), annotated
             if selected:
                 assert annotated.startswith(original.splitlines(True)[0]), annotated
+                for index in range(6):
+                    os.write(fd, b"\x18b")
+                    wait(f"opened keep-{index}.c".encode())
         # Replay the Swift selection and attempt the adjacent edit through both mutation paths.
         proc.kill()
         proc.wait()
@@ -383,6 +403,16 @@ with tempfile.TemporaryDirectory() as directory:
             os.close(fd)
             proc, fd = launch(source)
             wait(b"C-h help")
+            # A chat initialization failure must leave the source out of review and retryable.
+            instructions = root / ".agents.md"
+            previous = instructions.read_bytes()
+            instructions.write_bytes(b"\xff")
+            os.write(fd, b"\x1bxchat-annotate\r")
+            wait(b"cannot initialize chat")
+            os.write(fd, b"\x18\x13")
+            wait(b"saved")
+            assert not Path(str(source) + ".edits").exists()
+            instructions.write_bytes(previous)
             annotation_resume.clear()
             os.write(fd, select_failure + b"\x1bxchat-annotate\r")
             wait(b"chat running")

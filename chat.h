@@ -10,7 +10,7 @@ char *chat_archive(buffer *b, size_t *len);
 void chat_restore(buffer *b);
 char *chat_saved_draft(void *object, size_t *len);
 buffer *chat_active(edit_state *e, bool writing);
-bool chat_tick(edit_state *e, buffer *b);
+bool chat_tick(edit_state *e, int id);
 bool chat_stop(edit_state *e, buffer *b);
 bool chat_busy(void *chat);
 const char *chat_style(void *chat, size_t pos);
@@ -19,6 +19,7 @@ enum { CHAT_OPEN, CHAT_NEW, CHAT_CLEAR, CHAT_SEND, CHAT_PREV = 'p', CHAT_NEXT = 
 
 // Editor operations used by the agent and transcript.
 buffer *chat_target(edit_state *e, bool fresh);
+buffer *chat_document(edit_state *e, int id);
 void *chat_handle(buffer *b);
 char *chat_slice(buffer *b, size_t start, size_t *len);
 size_t chat_draft(buffer *b);
