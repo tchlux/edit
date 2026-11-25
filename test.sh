@@ -2326,6 +2326,12 @@ python3 ./tui_view.py 6:100 '^x^fb
 ' "$buffer_dir/a" > "$out"
 grep -q 'opened.gamma' "$out"
 
+# Quitting names a modified file even when a clean file is active.
+python3 ./tui_view.py 6:100 '^x3^x^fgamma
+X^x0^x^c' "$buffer_dir/b" > "$out"
+grep -q '^>01:beta$' "$out"
+grep -Fq '06:gamma.modified..C-x.C-c.again.to.quit' "$out"
+
 # Mark three files, unmark the middle one and close the other two, saving the dirty file.
 python3 ./tui_view.py 9:200 '^x^fb
 ^x^fgamma

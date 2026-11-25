@@ -7488,7 +7488,7 @@ static int cmd_quit(edit_state * e, int key) {
   for (int i = 0; i < e->n_buffers; i++)
     if (e->buffers[i].kind == BUFFER_FILE && e->buffers[i].dirty && ! e->quit_confirm) {
       e->quit_confirm = true;
-      set_status(e, "modified; C-x C-c again to quit");
+      set_status(e, "%s modified. C-x C-c again to quit", file_name(e->buffers[i].path));
       (void) key;
       return 0;
     }
