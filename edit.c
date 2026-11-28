@@ -6756,7 +6756,7 @@ static int run_submit(edit_state * e) {
     run_append(e, header, strlen(header));
     return set_status(e, "cannot start command"), 0;
   }
-  set_status(e, "running (C-g cancels)");
+  set_status(e, "running (C-g in *run* cancels)");
   while (!e->raw && e->run_pid) run_poll(e, false);
   return 0;
 }
@@ -6764,7 +6764,7 @@ static int run_submit(edit_state * e) {
 static int cmd_run(edit_state * e, int key) {
   char path[PATH_SIZE];
   (void) key;
-  if (e->run_pid) return set_status(e, "command running (C-g cancels)"), 0;
+  if (e->run_pid) return set_status(e, "command running (C-g in *run* cancels)"), 0;
   if (active_file_path(e, path, sizeof(path)) != 0) return set_status(e, "no file"), 0;
   e->run_cmd[0] = '\0';
   int loaded = run_config_load(path, e->run_cmd, sizeof(e->run_cmd));
@@ -8358,7 +8358,8 @@ static int dispatch_key(edit_state * e, int key) {
     clear_prompt_mark(e);
     return set_status(e, "cancel"), 0;
   }
-  if (key == KEY_CTRL('g') && e->run_pid && !modal) { run_poll(e, true); return 0; }
+  if (key == KEY_CTRL('g') && !modal && e->run_pid && active_buffer(e)->kind == BUFFER_RUN)
+    return run_poll(e, true), 0;
   if (key == KEY_CTRL('g') || (key == KEY_ESC && active_buffer(e)->kind == BUFFER_HELP))
     return action_other(e), cmd_cancel(e, key);
   if (e->command_prompt) return command_dispatch(e, key);

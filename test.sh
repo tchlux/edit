@@ -246,7 +246,7 @@ int main(int argc, char ** argv) {
       CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 4;
       while (!ready && CFAbsoluteTimeGetCurrent() < deadline) {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
-        ready = run.cursorVisible && [[run lineText:9] isEqualToString:@"import os"];
+        ready = run.cursorVisible && (stage || [[run lineText:9] isEqualToString:@"import os"]);
         if (stage == 0) {
           for (int row = 0; row < 6 && ready; row++)
             for (int col = 0; expected[row][col]; col++)
@@ -259,8 +259,15 @@ int main(int argc, char ** argv) {
         }
       }
       assert(ready);
-      if (!stage) assert([NSFileManager.defaultManager createFileAtPath:
-        [home stringByAppendingPathComponent:@"release"] contents:nil attributes:nil]);
+      if (!stage) {
+        [run sendKey:"\030o#"];
+        await_window(run, @"#import os");
+        [run panicCancel];
+        [run sendKey:"#"];
+        await_window(run, @"##import os");
+        assert([NSFileManager.defaultManager createFileAtPath:
+          [home stringByAppendingPathComponent:@"release"] contents:nil attributes:nil]);
+      }
     }
     [run stopEditor];
     unsetenv("EDIT_SESSION");

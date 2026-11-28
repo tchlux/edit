@@ -250,7 +250,7 @@ to exercise Light against temporary source files.
   (for example, `python3`). The cursor starts after a space, ready for an argument.
 - `*run*` shows the local start time, command, and working directory, then
   streams highlighted output from a dedicated terminal. Python prints appear
-  line by line. `C-g` cancels a running command. A single pane
+  line by line. To cancel the command, focus `*run*` and press `C-g`. A single pane
   splits below in a tall window or to the right in a wide one. With several
   panes, Edit uses the smallest pane after the source in `C-x o` order.
   Ties go to the first match, and the search wraps when the source is last.
