@@ -120,7 +120,7 @@ enum { TRACK_SAME, TRACK_INSERT, TRACK_DELETE };
 enum { LAYOUT_ROWS, LAYOUT_COLS };
 enum { LAYOUT_LEAF = -1 };
 enum { BUFFER_FILE, BUFFER_SCRATCH, BUFFER_LIST, BUFFER_HELP, BUFFER_RUN, BUFFER_FIND, BUFFER_REVIEW, BUFFER_SPELL };
-enum { INPUT_NONE, INPUT_LINE, INPUT_VARIABLE, INPUT_C_FORMAT };
+enum { INPUT_NONE, INPUT_LINE, INPUT_VARIABLE, INPUT_C_FORMAT, INPUT_ALIGN };
 enum { ACTION_OTHER, ACTION_KILL, ACTION_YANK };
 
 typedef struct {
@@ -917,12 +917,13 @@ static int buffer_resume_edits(buffer * b) {
   p += strlen(header);
   size_t base_len = 0;
   size_t proposed_len = 0;
-  if (parse_size_line(&p, end, "base %zu\n%n", &base_len) != 0 ||
+  // Consume exactly the header newline. The payload can itself start with whitespace.
+  if (parse_size_line(&p, end, "base %zu%*1[\n]%n", &base_len) != 0 ||
       base_len > (size_t) (end - p)) return free(data), -1;
   char * base = p;
   p += base_len;
   if (p >= end || *p++ != '\n' ||
-      parse_size_line(&p, end, "proposed %zu\n%n", &proposed_len) != 0 ||
+      parse_size_line(&p, end, "proposed %zu%*1[\n]%n", &proposed_len) != 0 ||
       proposed_len > (size_t) (end - p)) return free(data), -1;
   char * proposed = p;
   p += proposed_len;
@@ -940,7 +941,7 @@ static int buffer_resume_edits(buffer * b) {
       char kind[8];
       unsigned group;
       used = 0;
-      if (sscanf(p, "%7s %zu %zu %u\n%n", kind, &loaded[i].pos,
+      if (sscanf(p, "%7s %zu %zu %u%*1[\n]%n", kind, &loaded[i].pos,
                  &loaded[i].len, &group, &used) != 4 || used <= 0 ||
           loaded[i].len > (size_t) (end - (p + used)))
         return free(loaded), free(data), -1;
@@ -1001,6 +1002,7 @@ static int buffer_resume_edits(buffer * b) {
   history_free_buffer(b);
   b->history = loaded;
   b->n_history = b->history_cap = b->undo_at = b->redo_end = n_loaded;
+  if (n_loaded) b->history_group = loaded[n_loaded - 1].group;
   b->suggested_history_start = 0;
   b->dirty = false;
   b->suggested = true;
@@ -1010,7 +1012,7 @@ static int buffer_resume_edits(buffer * b) {
     size_t text_len = 0;
     edit_comment * c = &b->comments[i];
     used = 0;
-    if (sscanf(p, "comment %zu %zu %zu\n%n", &c->start, &c->end,
+    if (sscanf(p, "comment %zu %zu %zu%*1[\n]%n", &c->start, &c->end,
                &text_len, &used) != 3 || used <= 0 || p + used > end ||
         text_len > (size_t) (end - (p + used))) return free(data), -1;
     p += used;
@@ -1022,7 +1024,7 @@ static int buffer_resume_edits(buffer * b) {
     if (p >= end || *p++ != '\n') return free(data), -1;
     if (end - p >= 9 && memcmp(p, "selected ", 9) == 0) {
       size_t selected_len = 0;
-      if (parse_size_line(&p, end, "selected %zu\n%n", &selected_len) != 0 ||
+      if (parse_size_line(&p, end, "selected %zu%*1[\n]%n", &selected_len) != 0 ||
           selected_len > (size_t) (end - p)) return free(data), -1;
       p += selected_len;
       if (p >= end || *p++ != '\n') return free(data), -1;
@@ -1052,9 +1054,8 @@ static int smart_match(const char * regex, const char * text, size_t len,
   return 0;
 }
 
-static int buffer_search(buffer * b, size_t from, const char * regex,
-                         size_t * start, size_t * end) {
-  size_t len = buffer_len(b);
+static int buffer_search_range(buffer * b, size_t from, size_t len, const char * regex,
+                               size_t * start, size_t * end) {
   if (from > len) from = len;
   char * text = malloc(len - from + 1);
   if (text == NULL) return -1;
@@ -1069,6 +1070,11 @@ static int buffer_search(buffer * b, size_t from, const char * regex,
   *start = from + (size_t) a;
   *end = from + (size_t) z;
   return 1;
+}
+
+static int buffer_search(buffer * b, size_t from, const char * regex,
+                         size_t * start, size_t * end) {
+  return buffer_search_range(b, from, buffer_len(b), regex, start, end);
 }
 
 static int buffer_search_back(buffer * b, size_t from, const char * regex,
@@ -2965,6 +2971,8 @@ static key_event read_key_event(edit_state * e, int timeout_ms) {
     else if (seq[0] == '[' && n == 5 && memcmp(seq, "[201~", 5) == 0) ev.key = KEY_PASTE_END;
     else if ((n == 6 && !memcmp(seq, "[13;2u", 6)) ||
              (n == 9 && !memcmp(seq, "[27;2;13~", 9))) ev.key = KEY_SHIFT_ENTER;
+    else if ((n == 6 && !memcmp(seq, "[47;5u", 6)) ||
+             (n == 9 && !memcmp(seq, "[27;5;47~", 9))) ev.key = KEY_CTRL('_');
     else if (final == 'A') ev.key = KEY_UP;
     else if (final == 'B') ev.key = KEY_DOWN;
     else if (final == 'C') ev.key = KEY_RIGHT;
@@ -4260,7 +4268,8 @@ static bool active_prompt_slot(edit_state * e, prompt_slot * s) {
     return true;
   }
   if (e->input_prompt) {
-    const char * label = e->input_prompt == INPUT_VARIABLE ? "Variable name: " :
+    const char * label = e->input_prompt == INPUT_ALIGN ? "Align regexp: " :
+                         e->input_prompt == INPUT_VARIABLE ? "Variable name: " :
                          e->input_prompt == INPUT_C_FORMAT ? "C format [%d]: " : "goto line: ";
     *s = (prompt_slot){label, e->input_text, &e->input_len,
                        &e->input_pos, sizeof(e->input_text)};
@@ -6104,13 +6113,14 @@ static int cmd_undo(edit_state * e, int key) {
   unsigned undo_group = ++b->history_group;
   pane * p = active_pane(e);
   for (int i = end - 1; i >= start; i--) {
-    history * h = &b->history[i];
-    if (h->kind == HIST_INSERT) {
-      edit_delete(e, h->pos, h->pos + h->len, undo_group, false);
-      p->cursor = h->pos;
+    // Recording the inverse can reallocate the history array.
+    history h = b->history[i];
+    if (h.kind == HIST_INSERT) {
+      edit_delete(e, h.pos, h.pos + h.len, undo_group, false);
+      p->cursor = h.pos;
     } else {
-      edit_insert(e, h->pos, h->text, h->len, undo_group, false);
-      p->cursor = h->pos + h->len;
+      edit_insert(e, h.pos, h.text, h.len, undo_group, false);
+      p->cursor = h.pos + h.len;
     }
   }
   p->preferred_col = SIZE_MAX;
@@ -7258,6 +7268,75 @@ static int cmd_goto_line(edit_state * e, int key) {
   return start_input(e, INPUT_LINE);
 }
 
+// Align the first match on each selected line, changing only its leading padding.
+static int cmd_align_regexp(edit_state * e, int key) {
+  pane * p = active_pane(e);
+  buffer * b = active_buffer(e);
+  size_t start, end;
+  bool submit = e->input_prompt == INPUT_ALIGN;
+  e->input_prompt = INPUT_NONE;
+  if (read_only_buffer(b)) return set_status(e, "read only"), 0;
+  if (!region_range(p, &start, &end)) return set_status(e, "select a region to align"), 0;
+#ifdef EDIT_COMPLETION
+  if (b->chat && (start < b->chat_start || chat_busy(b->chat)))
+    return set_status(e, "transcript is read only"), 0;
+#endif
+  if (!submit) return start_input(e, INPUT_ALIGN);
+  if (!e->input_len) return set_status(e, "empty regexp"), 0;
+
+  size_t lines = 1, count = 0, target = 0;
+  for (size_t i = start; i < end; i++) lines += buffer_at(b, i) == '\n';
+  struct padding { size_t start, match, col; } * gaps = calloc(lines, sizeof(*gaps));
+  if (!gaps) return set_status(e, "cannot align"), 0;
+  for (size_t pos = start; pos < end;) {
+    size_t stop = pos, match, after;
+    while (stop < end && buffer_at(b, stop) != '\n') stop++;
+    int found = buffer_search_range(b, pos, stop, e->input_text, &match, &after);
+    if (found < 0) return free(gaps), set_status(e, "cannot align"), 0;
+    if (found && match < stop && after <= stop) {
+      size_t gap = match;
+      while (gap > pos && (buffer_at(b, gap - 1) == ' ' || buffer_at(b, gap - 1) == '\t')) gap--;
+      size_t col = visual_col(e, b, line_start(b, pos), gap);
+      gaps[count++] = (struct padding){gap, match, col};
+      if (col + 1 > target) target = col + 1;
+    }
+    pos = stop + 1;
+  }
+  if (!count) return free(gaps), set_status(e, "no matches"), 0;
+  char * spaces = malloc(target);
+  if (!spaces) return free(gaps), set_status(e, "cannot align"), 0;
+  memset(spaces, ' ', target);
+
+  // Work backwards so each saved match stays valid as later lines change.
+  size_t tail = buffer_len(b) - end;
+  bool forward = p->cursor == end;
+  unsigned group = ++b->history_group;
+  set_status(e, "aligned");
+  while (count) {
+    struct padding gap = gaps[--count];
+    size_t pos = gap.start, col = gap.col;
+    while (pos < gap.match) {
+      size_t next = col + char_width(e, b, pos, col);
+      if (next > target) break;
+      col = next;
+      pos++;
+    }
+    if (edit_delete(e, pos, gap.match, group, true) != 0 ||
+        edit_insert(e, pos, spaces, target - col, group, true) != 0) {
+      set_status(e, "cannot align");
+      break;
+    }
+  }
+  end = buffer_len(b) - tail;
+  p->cursor = forward ? end : start;
+  p->mark = forward ? start : end;
+  p->preferred_col = SIZE_MAX;
+  free(spaces);
+  free(gaps);
+  (void) key;
+  return 0;
+}
+
 static int cmd_print(edit_state * e, int key) {
   enum { PYTHON, JS, C, CPP, FORTRAN };
   static const struct {
@@ -7624,10 +7703,11 @@ static const char HELP_TEXT[] =
   "  C-c C-e                           start suggested changes\n"
   "  C-c c, C-c d                      create/edit and delete comment\n"
   "  C-c ]                             show or hide comments\n"
-  "  C-c a, C-c r                      accept or reject all changes\n"
+  "  C-c C-a, C-c r                    accept or reject all changes\n"
   "\n"
   "Search\n"
   "  C-s, C-r                          search forward and reverse\n"
+  "  C-c a                             align a regexp in the selected region\n"
   "  invalid regex                     search as literal text\n"
   "  C-s/C-r again                     repeat search\n"
   "  Esc %                             query replace\n"
@@ -8172,7 +8252,8 @@ static binding bindings[] = {
   {{KEY_CTRL('c'), 'c'}, 2, cmd_comment, "comment"},
   {{KEY_CTRL('c'), 'd'}, 2, cmd_delete_comment, "delete-comment"},
   {{KEY_CTRL('c'), ']'}, 2, cmd_comments, "comments"},
-  {{KEY_CTRL('c'), 'a'}, 2, cmd_accept_all, "accept-all"},
+  {{KEY_CTRL('c'), 'a'}, 2, cmd_align_regexp, "align-regexp"},
+  {{KEY_CTRL('c'), KEY_CTRL('a')}, 2, cmd_accept_all, "accept-all"},
   {{KEY_CTRL('c'), 'r'}, 2, cmd_reject_all, "reject-all"},
   {{KEY_CTRL('c'), KEY_CTRL('r')}, 2, cmd_toggle_read_only, "toggle-read-only"},
   {{KEY_CTRL('c'), KEY_CTRL('w')}, 2, cmd_toggle_wrap, "toggle-word-wrap"},
@@ -8330,6 +8411,7 @@ static int run_dispatch(edit_state * e, int key) {
 static int input_dispatch(edit_state * e, int key) {
   if (key == KEY_ENTER) {
     clear_prompt_mark(e);
+    if (e->input_prompt == INPUT_ALIGN) return cmd_align_regexp(e, key);
     return e->input_prompt == INPUT_LINE ? goto_submit(e) : cmd_print(e, 'v');
   }
   prompt_slot s;

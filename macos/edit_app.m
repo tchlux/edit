@@ -831,7 +831,7 @@ static bool cell_same_text(cell *a, cell *b) {
   [menu addItem:[self contextItem:@"Delete Comment" bytes:"\003d" length:2]];
   [menu addItem:[self contextItem:@"Show/Hide Comments" bytes:"\003]" length:2]];
   [menu addItem:[NSMenuItem separatorItem]];
-  [menu addItem:[self contextItem:@"Accept All Changes" bytes:"\003a" length:2]];
+  [menu addItem:[self contextItem:@"Accept All Changes" bytes:"\003\001" length:2]];
   [menu addItem:[self contextItem:@"Reject All Changes" bytes:"\003r" length:2]];
   char request[64];
   int n = snprintf(request, sizeof(request), "\033[778;%u;%d;%d~", _spellingRequest, row + 1, col + 1);
@@ -1093,7 +1093,10 @@ static bool cell_same_text(cell *a, cell *b) {
   [self addCommand:@"Paste    C-y" bytes:"\031" length:1 to:commands];
   [self addCommand:@"Cycle Paste    Esc y" bytes:"\033y" length:2 to:commands];
   [self addCommand:@"Fill Paragraph    Esc q" bytes:"\033q" length:2 to:commands];
+  [self addCommand:@"Align Regexp    C-c a" bytes:"\003a" length:2 to:commands];
   [self addCommand:@"Undo    C-_ / C-x u" bytes:"\037" length:1 to:commands];
+  commands.itemArray.lastObject.keyEquivalent = @"/";
+  commands.itemArray.lastObject.keyEquivalentModifierMask = NSEventModifierFlagControl;
   [self addCommand:@"Redo    C-x r" bytes:"\030r" length:2 to:commands];
   [commands addItem:[NSMenuItem separatorItem]];
 
@@ -1126,7 +1129,7 @@ static bool cell_same_text(cell *a, cell *b) {
   [self addCommand:@"Create/Edit Comment    C-c c" bytes:"\003c" length:2 to:commands];
   [self addCommand:@"Delete Nearest Comment    C-c d" bytes:"\003d" length:2 to:commands];
   [self addCommand:@"Show/Hide Comments    C-c ]" bytes:"\003]" length:2 to:commands];
-  [self addCommand:@"Accept All Changes    C-c a" bytes:"\003a" length:2 to:commands];
+  [self addCommand:@"Accept All Changes    C-c C-a" bytes:"\003\001" length:2 to:commands];
   [self addCommand:@"Reject All Changes    C-c r" bytes:"\003r" length:2 to:commands];
   [self addCommand:@"Toggle Read-Only    C-c C-r" bytes:"\003\022" length:2 to:commands];
   [self addCommand:@"Cycle Visual Wrap    C-c C-w" bytes:"\003\027" length:2 to:commands];

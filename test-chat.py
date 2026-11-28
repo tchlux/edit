@@ -396,7 +396,7 @@ with tempfile.TemporaryDirectory() as directory:
                 assert b"changes 0\n" in sidecar.read_bytes()
                 os.write(fd, b"\x18r")
                 wait(b"redo")
-            os.write(fd, b"\x03a\x18\x13")
+            os.write(fd, b"\x03\x01\x18\x13")
             wait(b"saved")
             assert not sidecar.exists()
             annotated = source.read_text()

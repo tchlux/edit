@@ -200,7 +200,7 @@ selection, the agent reads the source and identifies the containing function.
 It proposes comments by line within that scope. Edit checks the anchors,
 formats the comment lines, and stages the batch as one undo step. A change to
 the source or review while the agent works invalidates the batch. From the
-source pane, `C-x C-s` saves the review to `.edits`, `C-c a` accepts it,
+source pane, `C-x C-s` saves the review to `.edits`, `C-c C-a` accepts it,
 and `C-c r` rejects it. The annotation instructions, including when to add a
 `WARNING:` comment, live in `chat-annotate.inc`.
 In terminals that send identical bytes for Enter and Shift+Enter, use
@@ -238,6 +238,9 @@ to exercise Light against temporary source files.
 
 - `C-/`, `C-_`, or `C-x u` undo.
 - `C-x r` redo.
+- `C-c a` (`M-x align-regexp`) prompts for an Edit search pattern. Select the
+  lines, enter a pattern such as `=`, and press Return to line up the first
+  match on each line. One undo restores the original spacing.
 - `C-c C-r` toggles read-only mode.
 - `C-c C-w` cycles overflow, character wrap, and word wrap. `.md` and `.txt` files open with word wrap; other files default to overflow.
 - In `Edit.app`, `C-x +` increases font size, `C-x _` (Shift-minus) decreases it,
@@ -275,7 +278,7 @@ to exercise Light against temporary source files.
 - `C-c ]` shows or hides the read-only Suggested Changes buffer on the right.
 - `C-x o` focuses it for normal navigation and search. The focused pane controls
   the other pane's scroll position and active change/comment highlight.
-- `C-c a` accepts all changes and writes the proposal to the original file.
+- `C-c C-a` accepts all changes and writes the proposal to the original file.
 - `C-c r` rejects all changes and restores the original file.
 
 An existing `file.edits` resumes automatically when its recorded base exactly

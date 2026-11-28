@@ -282,6 +282,14 @@ int main(int argc, char ** argv) {
     assert(sample.size.width == 900 && sample.origin.x == 0);
     [view sendKey:"WINDOW-ONE"];
     await_window(view, @"WINDOW-ONE");
+    [view sendKey:"\001#"];
+    await_window(view, @"#WINDOW-ONE");
+    [delegate buildMenus];
+    NSEvent *undo = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+      modifierFlags:NSEventModifierFlagControl timestamp:0 windowNumber:window.windowNumber
+      context:nil characters:@"\037" charactersIgnoringModifiers:@"/" isARepeat:NO keyCode:44];
+    [window sendEvent:undo];
+    await_window(view, @"WINDOW-ONE");
     NSRect frame = window.frame;
     [window close];
     assert(view.pid == 0 && !access(argv[1], F_OK));
@@ -1868,10 +1876,11 @@ python3 ./tui_view.py 4:100 '<raw><c-space><right>' "$tmp" > "$out"
 grep -F -q "$(printf '\033[0;38;2;224;224;224;48;2;32;32;32;7mm\033[0;38;2;224;224;224;48;2;32;32;32;38;2;238;221;130multiline_str')" "$out"
 
 printf 'abc\n' > "$tmp"
-./edit --render-keys 64:80 h "$tmp" > "$out"
+./edit --render-keys 100:80 h "$tmp" > "$out"
 grep -q 'M-x.chat-completion.*stream.code.completion' "$out"
 grep -q '\*help\*' "$out"
 grep -q 'C-c.x' "$out"
+grep -q 'C-c.a.*align.a.regexp' "$out"
 grep -q 'C-x.C-f' "$out"
 grep -q 'C-s' "$out"
 grep -q 'Esc.v' "$out"
@@ -1971,6 +1980,32 @@ python3 ./tui_view.py 8:40 '<esc>U<c-x>u<c-x>^s' "$command_file" > "$out"
 printf 'hello world\n' | cmp -s - "$command_file"
 python3 ./tui_view.py 8:40 '<c-c>^r<esc>U' "$command_file" > "$out"
 grep -q 'hello.world' "$out"
+
+# Align only the selected lines and the first matching delimiter on each line.
+align_file="$spell_dir/align"
+printf 'outside=0\né=1=2\n\tx      :3\nno match\nlast=4\n' > "$align_file"
+align_keys='^n<c-space>^n^n^n^ca[=:]
+'
+python3 ./tui_view.py 10:60 "${align_keys}<c-x>^s" "$align_file" > "$out"
+printf 'outside=0\né    =1=2\n\tx :3\nno match\nlast=4\n' | cmp - "$align_file"
+
+# Both extended terminal encodings of Ctrl-/ undo an entire multi-line alignment.
+for sequence in '[47;5u' '[27;5;47~'; do
+  printf 'a=1\nlong     =2\n' > "$align_file"
+  undo_key=$(printf '\033%s' "$sequence")
+  python3 ./tui_view.py 8:60 "<c-x>^p^ca=
+${undo_key}" "$align_file" > "$out"
+  grep -q 'a=1' "$out"
+  grep -q 'long.....=2' "$out"
+  grep -q 'undo' "$out"
+done
+
+# A large alignment crosses undo-history allocation boundaries.
+awk 'BEGIN { for (i=0; i<150; i++) print i "=x" }' > "$align_file"
+cp "$align_file" "$tmp.expected"
+./edit --render-keys 6:40 'xpCa=
+/xs' "$align_file" > "$out"
+cmp "$tmp.expected" "$align_file"
 
 # Transposition handles point, line ends, UTF-8, undo, and read-only buffers.
 transpose_file="$dir/transpose"
@@ -2748,6 +2783,9 @@ grep -q '^Xalpha$' "$review.edits"
 ./edit --render 7:60 "$review" > "$out"
 grep -q 'Xalpha' "$out"
 ./edit --render-keys 7:60 'Ca' "$review" > "$out"
+grep -q 'select a region' "$out"
+test -e "$review.edits"
+./edit --render-keys 7:60 "$(printf 'C\001')" "$review" > "$out"
 printf 'Xalpha\nbeta\n' | cmp -s - "$review"
 test ! -e "$review.edits"
 
@@ -2755,6 +2793,15 @@ test ! -e "$review.edits"
 printf 'Xalpha\nbeta\n' | cmp -s - "$review"
 ./edit --render-keys 7:60 'Cr' "$review" > "$out"
 printf 'Xalpha\nbeta\n' | cmp -s - "$review"
+test ! -e "$review.edits"
+
+# Reopen a whitespace-only alignment, undo a later edit, and accept the aligned text.
+printf '  a=1\nlong       =2\n' > "$review"
+./edit --render-keys 7:60 "$suggested_keys"'xpCa=
+xs' "$review" > "$out"
+printf '  a=1\nlong       =2\n' | cmp - "$review"
+./edit --render-keys 7:60 "X/$(printf 'C\001')" "$review" > "$out"
+printf '  a  =1\nlong =2\n' | cmp - "$review"
 test ! -e "$review.edits"
 
 wrap_move="$dir/wrap-move"
