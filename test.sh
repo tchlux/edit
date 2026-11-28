@@ -2699,6 +2699,32 @@ env SHELL=/bin/zsh HOME="$fail_home" python3 ./tui_view.py 8:120 "^cxsh -c 'echo
 grep -q 'err' "$out"
 grep -q 'exit.7' "$out"
 
+# Check the actual run pane colors, including output that resembles editor metadata.
+mkdir -p "$dir/color-home/.edit"
+cat > "$dir/color-job" <<'SH'
+echo '# Results'
+echo "cmd: return 42 'ok' **bold**"
+echo "It's ordinary prose in a sentence."
+echo 'exit 9'
+exit "$1"
+SH
+for code in 0 7; do
+  printf 'run\t%s\tsh color-job %s\n' "$dir/a" "$code" > "$dir/color-home/.edit/config"
+  HOME="$dir/color-home" SHELL=/bin/sh ./edit --render-keys-color 48:120 "Cx${enter}" "$dir/a" > "$out"
+  for prefix in 'started: ' 'cmd: sh color-job' 'dir: '; do
+    grep -Fq "${esc}[38;2;155;170;195m$prefix" "$out"
+  done
+  grep -Fq "${esc}[38;2;135;206;250m# Results" "$out"
+  grep -Fq "cmd: ${esc}[38;2;0;255;255mreturn${esc}[0m ${esc}[38;2;176;196;222m42" "$out"
+  grep -Fq "${esc}[38;2;255;160;122m'ok'" "$out"
+  grep -Fq "${esc}[1mbold" "$out"
+  grep -Fxq "It's ordinary prose in a sentence." "$out"
+  grep -Fq "exit ${esc}[38;2;176;196;222m9" "$out"
+  color='145;225;160'
+  [ "$code" = 0 ] || color='235;145;145'
+  grep -Fxq "${esc}[38;2;${color}mexit $code${esc}[0m" "$out"
+done
+
 cap_home="$dir/cap-home"
 mkdir "$cap_home"
 env SHELL=/bin/zsh HOME="$cap_home" EDIT_RUN_OUTPUT_MAX=32 python3 ./tui_view.py 9:120 "^cxpython3 -c 'print(\"x\"*80)'

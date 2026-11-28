@@ -139,7 +139,8 @@ static int _suffix(const char * path, const char * suffix) {
 }
 
 static int _markdown_path(const char * path) {
-  return _suffix(path, ".md") || _suffix(path, ".markdown") || _suffix(path, ".txt");
+  return (path && !strcmp(path, "*run*")) || _suffix(path, ".md") ||
+    _suffix(path, ".markdown") || _suffix(path, ".txt");
 }
 
 static int _fortran_path(const char * path) {
@@ -531,7 +532,7 @@ static void _document_notes(grammar * g, const char * line, size_t len,
 }
 
 static void _markdown_inline(grammar * g, const char * line, size_t len,
-                             const char ** sgrs, int * attrs) {
+                             const char ** sgrs, int * attrs, int run) {
   for (size_t i = 0; i < len; i++) {
     if (line[i] == '`') {
       size_t j = i + 1;
@@ -568,25 +569,45 @@ static void _markdown_inline(grammar * g, const char * line, size_t len,
         _paint(sgrs, len, j, j + n, _sgr(g, "decorator"));
         i = j + n - 1;
       }
+    } else if (run && (line[i] == '"' || line[i] == '\'') && (!i || !_word_char(line[i-1]))) {
+      size_t j = _quote_end(line, len, i);
+      if (j > i + 1 && line[j-1] == line[i]) {
+        _paint_over(sgrs, len, i, j, _sgr(g, "string"));
+        i = j - 1;
+      }
+    } else if (run && isdigit((unsigned char) line[i])) {
+      size_t j = _number_end(line, len, i);
+      _paint(sgrs, len, i, j, _sgr(g, "number"));
+      i = j - 1;
+    } else if (run && _word_start(line[i])) {
+      size_t j = i + 1;
+      while (j < len && _word_char(line[j])) j++;
+      const char * word = line + i;
+      if (_word_in("true false null True False None NULL", word, j - i))
+        _paint(sgrs, len, i, j, _sgr(g, "constant"));
+      else if (_word_in("if else for while switch case break continue return def class "
+                        "import try except catch throw raise const let var function", word, j - i))
+        _paint(sgrs, len, i, j, _sgr(g, "keyword"));
+      i = j - 1;
     }
   }
 }
 
 static void _document_highlight(grammar * g, const char * path, const char * line,
                                 size_t len, const char ** sgrs, int * attrs) {
-  int markdown = _markdown_path(path);
+  int run = !strcmp(path, "*run*");
   size_t i = _lead(line, len);
 
-  if (markdown && (g->markdown_fence != '\0' || _md_fence(line, len))) {
+  if (g->markdown_fence != '\0' || _md_fence(line, len)) {
     _paint(sgrs, len, 0, len, _sgr(g, "string"));
     return;
   }
-  if (markdown && _md_heading(line, len)) {
+  if (_md_heading(line, len)) {
     _paint(sgrs, len, 0, len, _sgr(g, "function"));
     return;
   }
-  if (markdown && _md_rule(line, len)) {
-    _paint(sgrs, len, 0, len, _sgr(g, "operator"));
+  if (_md_rule(line, len)) {
+    _paint(sgrs, len, 0, len, _sgr(g, run ? "decorator" : "operator"));
     return;
   }
   if (i < len && line[i] == '>') _paint(sgrs, len, i, i + 1, _sgr(g, "comment"));
@@ -602,7 +623,7 @@ static void _document_highlight(grammar * g, const char * path, const char * lin
 
   _document_urls(g, line, len, sgrs);
   _document_notes(g, line, len, sgrs);
-  if (markdown) _markdown_inline(g, line, len, sgrs, attrs);
+  _markdown_inline(g, line, len, sgrs, attrs, run);
 }
 
 static void _fortran_highlight(grammar * g, const char * line, size_t len,

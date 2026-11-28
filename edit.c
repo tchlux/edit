@@ -186,6 +186,7 @@ struct buffer {
   bool kill_mark;
   bool read_only;
   int kind;
+  size_t run_header_end;
   int find_group_columns;
   int find_dir_width;
   int find_file_width;
@@ -2161,6 +2162,10 @@ static int session_buffer(FILE * f, bool writing, buffer * b) {
   SESSION_FIELD(b->dirty); SESSION_FIELD(b->read_only); SESSION_FIELD(b->kind);
   if (b->kind < BUFFER_FILE || b->kind > BUFFER_SPELL ||
       b->cursor > buffer_len(b) || b->top > buffer_len(b)) return -1;
+  if (!writing && b->kind == BUFFER_RUN) {
+    const char * separator = strstr(b->data, "\n\n");
+    if (separator) b->run_header_end = (size_t)(separator - b->data) + 2;
+  }
   SESSION_FIELD(b->highlighting_off); SESSION_FIELD(b->spelling_off);
   SESSION_FIELD(b->find_group_columns); SESSION_FIELD(b->find_dir_width); SESSION_FIELD(b->find_file_width);
   SESSION_FIELD(b->undo_at); SESSION_FIELD(b->redo_end); SESSION_FIELD(b->clean_at);
@@ -3523,8 +3528,8 @@ static syntax_point syntax_before(buffer * b, size_t end) {
     if (b->syntax[mid].pos <= end) lo = mid + 1;
     else hi = mid;
   }
-  syntax_point state = lo ? b->syntax[lo - 1] : (syntax_point){0};
-  if (state.pos == end) return state;
+  syntax_point state = lo ? b->syntax[lo - 1] : (syntax_point){.pos = b->run_header_end};
+  if (state.pos >= end) return state;
   grammar lexical = {0};
   lexical.triple_quote = state.quote;
   lexical.markdown_fence = state.fence;
@@ -3931,7 +3936,13 @@ static size_t render_buffer_line(edit_state * e, output * o, buffer * b, pane * 
       for (int r = 0; r < b->n_review && b->review[r].offset <= start; r++) review_line = &b->review[r];
   }
 
-  if (!b->chat && !b->render_highlighted && e->has_grammar && b->kind != BUFFER_FIND && b->kind != BUFFER_REVIEW && b->kind != BUFFER_LIST) {
+  const char * run_color = NULL;
+  if (b->kind == BUFFER_RUN) {
+    if (start < b->run_header_end) run_color = "38;2;155;170;195";
+    else if (!e->run_pid && read == buffer_len(b) && starts_with(line, "exit "))
+      run_color = !strcmp(line, "exit 0") ? "38;2;145;225;160" : "38;2;235;145;145";
+  }
+  if (!run_color && !b->chat && !b->render_highlighted && e->has_grammar && b->kind != BUFFER_FIND && b->kind != BUFFER_REVIEW && b->kind != BUFFER_LIST) {
     if (e->grammar.is_default) {
       syntax_point state = syntax_before(b, start);
       e->grammar.triple_quote = state.quote;
@@ -4027,6 +4038,7 @@ static size_t render_buffer_line(edit_state * e, output * o, buffer * b, pane * 
         n && line[n - 1] == '/';
       sgr = dir ? "38;2;110;195;240" : "38;2;224;224;224";
     }
+    else if (run_color && !b->highlighting_off) sgr = run_color;
     else if (!b->highlighting_off && span < n_spans && i >= spans[span].start) {
       sgr = spans[span].sgr;
       new_attr = spans[span].attr & (GRAMMAR_ATTR_BOLD | GRAMMAR_ATTR_ITALIC);
@@ -6741,6 +6753,7 @@ static int show_run_buffer(edit_state * e, const char * header) {
     if (!reserve_buffer_slot(e, id)) return -1;
   }
   if (buffer_set_text(&e->buffers[id], "*run*", BUFFER_RUN, header)) return -1;
+  e->buffers[id].run_header_end = strlen(header);
   if (id == e->n_buffers) e->n_buffers++;
   clamp_panes(e, id);
   e->active_pane = target;
