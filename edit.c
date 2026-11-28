@@ -2324,15 +2324,27 @@ static int run_config_load(const char * path, char * cmd, size_t n) {
   char * line = NULL;
   size_t cap = 0;
   int found = -1;
+  bool per_file = false;
   while (getline(&line, &cap, f) >= 0) {
     chomp(line);
-    if (strncmp(line, "run\t", 4) != 0) continue;
-    char * tab = strchr(line + 4, '\t');
-    if (tab == NULL) continue;
-    *tab = '\0';
-    if (strcmp(line + 4, path) == 0) {
-      if (strlen(tab + 1) >= n) cmd[0] = '\0', found = -2;
-      else memcpy(cmd, tab + 1, strlen(tab + 1) + 1), found = 0;
+    const char * value;
+    if (!strncmp(line, "run\t", 4)) {
+      char * tab = strchr(line + 4, '\t');
+      if (!tab) continue;
+      *tab = '\0';
+      if (strcmp(line + 4, path)) continue;
+      value = tab + 1;
+      per_file = true;
+    } else if (!per_file && !strncmp(line, "run-default\t", 12)) value = line + 12;
+    else continue;
+    size_t len = strlen(value);
+    bool space = !per_file && len && !isspace((unsigned char)value[len - 1]);
+    if (len + space >= n) cmd[0] = '\0', found = -2;
+    else {
+      memcpy(cmd, value, len);
+      if (space) cmd[len++] = ' ';
+      cmd[len] = '\0';
+      found = 0;
     }
   }
   free(line);
@@ -2382,6 +2394,7 @@ static bool regex_path(const char * s) {
 static void common_prefix(char * s, const char * t) {
   size_t i = 0;
   while (s[i] != '\0' && t[i] != '\0' && s[i] == t[i]) i++;
+  while (i && ((unsigned char)t[i] & 0xc0) == 0x80) i--;
   s[i] = '\0';
 }
 
@@ -6505,6 +6518,87 @@ static int active_file_path(edit_state * e, char * path, size_t n) {
   return path_absolute(b->path, path, n);
 }
 
+static int run_complete(edit_state * e, prompt_slot * s) {
+  // Decode the shell word up to the cursor without evaluating the command.
+  char word[COMMAND_SIZE], quote = 0;
+  size_t len = 0, start = 0, pos = *s->pos;
+  for (size_t i = 0; i < pos; i++) {
+    char c = s->text[i];
+    if (!quote && (isspace((unsigned char)c) || strchr(";|&()<>", c))) {
+      len = 0;
+      start = i + 1;
+    } else if (!quote && (c == '\'' || c == '"')) quote = c;
+    else if (quote && c == quote) quote = 0;
+    else if (c == '\\' && quote != '\'' && i + 1 < pos &&
+             (!quote || strchr("\"\\$`", s->text[i + 1]))) word[len++] = s->text[++i];
+    else word[len++] = c;
+  }
+  word[len] = '\0';
+
+  // Resolve the directory while keeping the user's spelling in the prompt.
+  const char * prefix = word, * base = file_name(word);
+  char root[PATH_SIZE] = "", dir[PATH_SIZE];
+  if (pos - start >= 2 && !strncmp(s->text + start, "~/", 2)) {
+    if (path_absolute("~", root, sizeof(root))) return set_footer(e, "no home directory"), 0;
+    prefix++;
+  } else if (word[0] != '/') {
+    if (active_file_path(e, root, sizeof(root))) return set_footer(e, "no file"), 0;
+    root[file_name(root) - root] = '\0';
+  }
+  if (snprintf(dir, sizeof(dir), "%s%.*s", root, (int)(base - prefix), prefix) >= (int)sizeof(dir))
+    return set_footer(e, "path too long"), 0;
+  DIR * d = opendir(dir);
+  if (!d) return set_footer(e, "no such directory"), 0;
+  char match[PATH_SIZE] = "", choices[STATUS_SIZE] = "";
+  int count = 0;
+  for (struct dirent * ent; (ent = readdir(d));) {
+    const char * name = ent->d_name;
+    if ((*name == '.' && *base != '.') || !strcmp(name, ".") || !strcmp(name, "..") ||
+        !starts_with(name, base)) continue;
+    const char * p = name;
+    while (*p && !iscntrl((unsigned char)*p)) p++;
+    if (*p) continue;
+    if (count) common_prefix(match, name);
+    else snprintf(match, sizeof(match), "%s", name);
+    size_t used = strlen(choices);
+    snprintf(choices + used, sizeof(choices) - used, "%s%s", count ? "  " : "", name);
+    count++;
+  }
+  struct stat st;
+  bool directory = count == 1 && !fstatat(dirfd(d), match, &st, 0) && S_ISDIR(st.st_mode);
+  closedir(d);
+  if (!count) return set_footer(e, "no match"), 0;
+
+  // Escape only the new suffix, respecting any open quote.
+  char suffix[4 * sizeof(match) + 4];
+  size_t n = 0;
+  for (const char * p = match + strlen(base); *p; p++) {
+    if ((quote == '\'' && *p == '\'') || (quote == '"' && *p == '!')) {
+      suffix[n++] = quote;
+      suffix[n++] = '\\';
+      suffix[n++] = *p;
+      suffix[n++] = quote;
+      continue;
+    }
+    if ((!quote && (unsigned char)*p < 128 && !isalnum((unsigned char)*p) && !strchr("._-+/", *p)) ||
+        (quote == '"' && strchr("\"\\$`", *p))) suffix[n++] = '\\';
+    suffix[n++] = *p;
+  }
+  if (directory && s->text[pos] != '/') suffix[n++] = '/';
+  else if (count == 1 && pos == *s->len) {
+    if (quote) suffix[n++] = quote;
+    suffix[n++] = ' ';
+  }
+  if (!n && count > 1) return set_footer(e, "%d matches: %s", count, choices), 0;
+  // Reuse a matching tail when completing in the middle of a path.
+  size_t overlap = *s->len - pos;
+  if (overlap > n) overlap = n;
+  while (overlap && memcmp(suffix + n - overlap, s->text + pos, overlap)) overlap--;
+  clear_prompt_mark(e);
+  if (prompt_insert(e, s, suffix, n - overlap)) *s->pos += overlap;
+  return 0;
+}
+
 static int shell_capture(edit_state * e, const char * dir, const char * cmd, output * o) {
   int p[2];
   size_t max = env_run_output_max();
@@ -6529,7 +6623,7 @@ static int shell_capture(edit_state * e, const char * dir, const char * cmd, out
     dup2(p[1], STDERR_FILENO);
     close(p[0]);
     close(p[1]);
-    chdir(dir);
+    if (chdir(dir) != 0) { perror(dir); _exit(1); }
     const char * shell = getenv("SHELL");
     if (shell == NULL || shell[0] == '\0') shell = "/bin/sh";
     char script[COMMAND_SIZE + 16];
@@ -8098,6 +8192,10 @@ static int run_dispatch(edit_state * e, int key) {
   if (key == KEY_ENTER) return clear_prompt_mark(e), run_submit(e);
   prompt_slot s = {"run: ", e->run_cmd, &e->run_len,
                    &e->run_pos, sizeof(e->run_cmd)};
+  if (key == KEY_CTRL('i')) {
+    e->footer[0] = '\0';
+    return run_complete(e, &s);
+  }
   prompt_edit(e, &s, key);
   set_status(e, "run: %s", e->run_cmd);
   return 0;

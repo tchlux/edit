@@ -2578,6 +2578,17 @@ env SHELL=/bin/zsh HOME="$run_home" python3 ./tui_view.py 8:120 '^cx
 ' "$dir/a" > "$out"
 grep -q 'cmd:.printf.command-output' "$out"
 
+# Complete from the source directory, including a second Tab inside a spaced directory.
+printf 'run-default\tpython3\n' >> "$run_home/.edit/config"
+mkdir "$dir/local scripts"
+printf 'print("buffer-local-run")\n' > "$dir/local scripts/test_inkling_failure.py"
+env SHELL=/bin/sh HOME="$run_home" python3 ./tui_view.py 9:120 '^cxloc<tab>test_inkling<tab>
+' "$dir/new.py" > "$out"
+grep -q 'buffer-local-run' "$out"
+grep -q 'exit.0' "$out"
+env HOME="$run_home" python3 ./tui_view.py 6:100 '^cx' "$dir/a" > "$out"
+grep -q 'run:.printf.command-output' "$out"
+
 printf 'alpha\n' > "$dir/a"
 dirty_home="$dir/dirty-home"
 mkdir "$dirty_home"

@@ -243,7 +243,11 @@ to exercise Light against temporary source files.
 - In `Edit.app`, `C-x +` increases font size, `C-x _` (Shift-minus) decreases it,
   and `C-x )` (Shift-zero) resets it to 14 points. `C-x =` and `C-x -` also work.
   In a separate terminal, use that terminal’s font controls.
-- `C-c x` runs a remembered shell command for the current file.
+- `C-c x` opens the run prompt. Tab completes paths relative to the current
+  file’s directory, where Enter runs the command. Edit remembers the command
+  for that file. To prefill the prompt for files without a saved command, add
+  a line to `~/.edit/config` with `run-default`, a tab, and the command
+  (for example, `python3`). The cursor starts after a space, ready for an argument.
 
 ### Suggested Changes
 
