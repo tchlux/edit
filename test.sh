@@ -225,6 +225,42 @@ int main(int argc, char ** argv) {
     [app setActivationPolicy:NSApplicationActivationPolicyProhibited];
     SessionTestDelegate *delegate = [SessionTestDelegate new];
     app.delegate = delegate;
+    // Submit a gated command through the native Return key and inspect the live cells.
+    NSString *home = [NSString stringWithUTF8String:getenv("HOME")];
+    NSString *job = [home stringByAppendingPathComponent:@"job.sh"];
+    [@"echo 12345\nuntil test -f release; do sleep 0.05; done\nexit 7\n"
+      writeToFile:job atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    EditTerminalView *run = [[EditTerminalView alloc] initWithPath:job];
+    [run setFrameSize:NSMakeSize(520, 700)];
+    await_window(run, @"echo 12345");
+    [run sendKey:"\003xsh job.sh"];
+    [run keyDown:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+      modifierFlags:0 timestamp:0 windowNumber:0 context:nil characters:@"\r"
+      charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36]];
+    int first = run.rows / 2;
+    const char *expected[] = {"started: 20", "cmd: sh job.sh", "dir: ", "", "12345"};
+    for (int stage = 0; stage < 2; stage++) {
+      BOOL ready = NO;
+      CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 4;
+      while (!ready && CFAbsoluteTimeGetCurrent() < deadline) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+        ready = run.cursorVisible && [[run lineText:10] isEqualToString:@"echo 12345"];
+        if (stage == 0) {
+          for (int row = 0; row < 5 && ready; row++)
+            for (int col = 0; expected[row][col]; col++)
+              if (run.cells[(first + row) * run.cols + col].ch != expected[row][col]) ready = NO;
+          cell number = run.cells[(first + 4) * run.cols];
+          ready = ready && number.fg[0] == 120 && number.fg[1] == 220 && number.fg[2] == 255;
+        } else {
+          for (int col = 0; col < 6 && ready; col++)
+            ready = run.cells[(first + 6) * run.cols + col].ch == "exit 7"[col];
+        }
+      }
+      assert(ready);
+      if (!stage) assert([NSFileManager.defaultManager createFileAtPath:
+        [home stringByAppendingPathComponent:@"release"] contents:nil attributes:nil]);
+    }
+    [run stopEditor];
     unsetenv("EDIT_SESSION");
     NSWindow *window = [delegate openPath:nil session:@{@"id": @"one"}];
     EditTerminalView *view = (EditTerminalView *)window.contentView;
@@ -2564,9 +2600,15 @@ printf 'theme	dark\n' > "$run_home/.edit/config"
 env SHELL=/bin/zsh HOME="$run_home" python3 ./tui_view.py 8:120 '^cxprintf command-output
 ' "$dir/a" > "$out"
 grep -q 'command-output' "$out"
-grep -q 'cursor:1:1' "$out"
+grep -q '│\*run\*' "$out"
 grep -q "theme	dark" "$run_home/.edit/config"
 grep -q "run	$dir/a	printf command-output" "$run_home/.edit/config"
+
+# From the first of four stacked panes, prefer the first of two smaller successors.
+env SHELL=/bin/sh HOME="$run_home" python3 ./tui_view.py 41:56 '^x2^xo^x2^xo^x2^xo^xo^cx
+' "$dir/a" > "$out"
+grep -q '35:\*run\*' "$out"
+grep -q '40:a.1:1' "$out"
 
 run_prompt_home="$dir/run-prompt-home"
 mkdir "$run_prompt_home"

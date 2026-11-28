@@ -290,6 +290,12 @@ static bool cell_same_text(cell *a, cell *b) {
   if (_dirtyRows) memset(_dirtyRows, 0, (size_t)_rows * sizeof(BOOL));
 }
 
+- (struct winsize)terminalSize {
+  NSSize size = self.bounds.size;
+  return (struct winsize){.ws_row = _rows, .ws_col = _cols,
+    .ws_xpixel = size.width, .ws_ypixel = size.height};
+}
+
 - (void)resizeGrid {
   NSSize size = [self cellSize];
   // Leave half a cell at each side and at least half a row below the grid.
@@ -313,7 +319,7 @@ static bool cell_same_text(cell *a, cell *b) {
   _dirtyRows = calloc((size_t)_rows, sizeof(BOOL));
   _dirtyAll = YES;
   [self flushDirty];
-  struct winsize ws = { .ws_row = (unsigned short)_rows, .ws_col = (unsigned short)_cols };
+  struct winsize ws = [self terminalSize];
   if (_fd > 0) ioctl(_fd, TIOCSWINSZ, &ws);
   if (_pid > 0) kill(_pid, SIGWINCH);
 }
@@ -342,7 +348,7 @@ static bool cell_same_text(cell *a, cell *b) {
     snapshot = [home stringByAppendingPathComponent:[@"session-" stringByAppendingString:_sessionID]];
   }
 
-  struct winsize ws = { .ws_row = (unsigned short)_rows, .ws_col = (unsigned short)_cols };
+  struct winsize ws = [self terminalSize];
   int master = -1;
   pid_t child = forkpty(&master, NULL, NULL, &ws);
   if (child == 0) {
@@ -748,8 +754,8 @@ static bool cell_same_text(cell *a, cell *b) {
     return [self sendBytes:&ctrl length:1];
   }
   _ignoreScrollUntil = 0;
-  if ((event.keyCode == 36 || event.keyCode == 76) && (flags & NSEventModifierFlagShift))
-    return [self sendKey:"\033[13;2u"];
+  if (event.keyCode == 36 || event.keyCode == 76)
+    return [self sendKey:(flags & NSEventModifierFlagShift) ? "\033[13;2u" : "\r"];
   if (event.keyCode == 53) return [self sendKey:"\x1b"];
   if (event.keyCode == 123) return [self sendKey:"\x1b[D"];
   if (event.keyCode == 124) return [self sendKey:"\x1b[C"];

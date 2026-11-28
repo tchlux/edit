@@ -248,6 +248,11 @@ to exercise Light against temporary source files.
   for that file. To prefill the prompt for files without a saved command, add
   a line to `~/.edit/config` with `run-default`, a tab, and the command
   (for example, `python3`). The cursor starts after a space, ready for an argument.
+- `*run*` shows the local start time, command, and working directory, then
+  streams highlighted output. `C-g` cancels a running command. A single pane
+  splits below in a tall window or to the right in a wide one. With several
+  panes, Edit uses the smallest pane after the source in `C-x o` order.
+  Ties go to the first match, and the search wraps when the source is last.
 
 ### Suggested Changes
 

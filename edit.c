@@ -301,7 +301,7 @@ typedef struct {
 typedef struct {
   pid_t pid;
   int input, output;
-  bool live, failed, header, waiting, redraw;
+  bool live, failed, header, redraw;
   int config_stage;
   spell_word * cache;
   unsigned frame;
@@ -369,7 +369,10 @@ struct edit_state {
   pane command_return;
   char command[STATUS_SIZE];
   size_t command_len, command_pos;
-  bool run_prompt;
+  pid_t run_pid;
+  int run_fd;
+  size_t run_remaining;
+  bool run_truncated, run_prompt;
   char run_cmd[COMMAND_SIZE];
   size_t run_len;
   size_t run_pos;
@@ -654,7 +657,10 @@ static void buffer_free(buffer * b) {
   b->revision = revision;
 }
 
+static void run_poll(edit_state * e, bool cancel);
+
 static void buffers_free(edit_state * e) {
+  run_poll(e, true);
   spell_close(e);
   if (e->spell.cache) {
     for (int i = 0; i < SPELL_CACHE_SIZE; i++) {
@@ -2766,7 +2772,7 @@ static int raw_on(edit_state * e) {
   return 0;
 }
 
-static int input_wait(edit_state * e, int usec) {
+static int input_wait(edit_state * e, int usec, bool background) {
   sigset_t block, previous;
   sigemptyset(&block);
   sigaddset(&block, SIGWINCH);
@@ -2781,7 +2787,11 @@ static int input_wait(edit_state * e, int usec) {
   FD_ZERO(&writes);
   int maxfd = STDIN_FILENO;
   spell_state * s = &e->spell;
-  if (s->waiting && s->pid) {
+  if (background && e->run_pid && e->run_fd >= 0) {
+    FD_SET(e->run_fd, &set);
+    if (e->run_fd > maxfd) maxfd = e->run_fd;
+  }
+  if (background && s->pid) {
     FD_SET(s->output, &set);
     if (s->output > maxfd) maxfd = s->output;
     if (s->send.len > s->sent) {
@@ -2841,7 +2851,7 @@ static key_event read_key_event(edit_state * e, int timeout_ms) {
   ev.key = -1;
   ev.start_ms = now_ms();
 
-  if (! input_wait(e, timeout_ms < 0 ? -1 : timeout_ms * 1000)) {
+  if (! input_wait(e, timeout_ms < 0 ? -1 : timeout_ms * 1000, true)) {
     ev.end_ms = now_ms();
     snprintf(ev.kind, sizeof(ev.kind), "timeout");
     return ev;
@@ -2854,7 +2864,7 @@ static key_event read_key_event(edit_state * e, int timeout_ms) {
   if (uc != KEY_ESC) {
     int need = (uc >= 0xf0) ? 4 : (uc >= 0xe0) ? 3 : (uc >= 0xc0) ? 2 : 1;
     while (ev.n_raw < need && ev.n_raw < (int) sizeof(ev.raw)) {
-      if (! input_wait(e, 20000)) break;
+      if (! input_wait(e, 20000, false)) break;
       if (! input_read(e, &c)) break;
       ev.raw[ev.n_raw++] = (unsigned char) c;
     }
@@ -2883,14 +2893,14 @@ static key_event read_key_event(edit_state * e, int timeout_ms) {
   char seq[32];
   int n = 0;
   while (n < (int) sizeof(seq)) {
-    if (! input_wait(e, 20000)) break;
+    if (! input_wait(e, 20000, false)) break;
     if (! input_read(e, &seq[n])) break;
     if (ev.n_raw < (int) sizeof(ev.raw)) ev.raw[ev.n_raw++] = (unsigned char) seq[n];
     n++;
     if ((n == 1) && ((seq[0] != '[') && (seq[0] != 'O'))) break;
     if ((seq[0] == 'O') && (n == 2)) break;
     if ((seq[0] == '[') && (n == 2) && seq[1] == 'M') {
-      while (n < 5 && input_wait(e, 20000) && input_read(e, &seq[n])) {
+      while (n < 5 && input_wait(e, 20000, false) && input_read(e, &seq[n])) {
         if (ev.n_raw < (int) sizeof(ev.raw)) ev.raw[ev.n_raw++] = (unsigned char) seq[n];
         n++;
       }
@@ -4360,6 +4370,7 @@ static void render_modeline(edit_state * e, output * o, pane * p,
   out_clip(o, file_name(b->path), &used, status_cols);
   modeline_pos(o, b, p, &used, status_cols);
   if (b->dirty) out_clip(o, " *", &used, status_cols);
+  if (b->kind == BUFFER_RUN && e->run_pid) out_clip(o, " Running", &used, status_cols);
   if (b->suggested) out_clip(o, " Suggested", &used, status_cols);
   if (read_only_buffer(b)) out_clip(o, " RO", &used, status_cols);
   if (p->wrap) out_clip(o, p->wrap == 2 ? " WordWrap" : " Wrap", &used, status_cols);
@@ -5773,7 +5784,7 @@ static output read_paste(edit_state * e) {
   output o = {0};
   int match = 0;
   char c;
-  while (input_wait(e, 20000) && input_read(e, &c)) {
+  while (input_wait(e, 20000, false) && input_read(e, &c)) {
     if (c == end[match]) {
       if (++match == (int) sizeof(end) - 1) return o;
       continue;
@@ -5974,7 +5985,7 @@ static int fast_insert(edit_state * e, int key) {
   output o = {0};
   char c = (char) key;
   paste_add(&o, c);
-  while (o.len < PASTE_FALLBACK_MAX && input_wait(e, 0) && input_read(e, &c)) {
+  while (o.len < PASTE_FALLBACK_MAX && input_wait(e, 0, false) && input_read(e, &c)) {
     if (! fallback_text_byte(c)) {
       input_unread(e, c);
       break;
@@ -6002,7 +6013,7 @@ static void input_unread_event(edit_state * e, key_event * ev) {
 
 static void batch_queued_arrows(edit_state * e, int key) {
   if (! arrow_batch_context(e, key)) return;
-  for (int i = 1; i < ARROW_BATCH_MAX && input_wait(e, 0); i++) {
+  for (int i = 1; i < ARROW_BATCH_MAX && input_wait(e, 0, false); i++) {
     key_event ev = read_key_event(e, 0);
     if (ev.key != key) {
       input_unread_event(e, &ev);
@@ -6599,13 +6610,13 @@ static int run_complete(edit_state * e, prompt_slot * s) {
   return 0;
 }
 
-static int shell_capture(edit_state * e, const char * dir, const char * cmd, output * o) {
+static int run_start(edit_state * e, const char * dir) {
   int p[2];
-  size_t max = env_run_output_max();
-  size_t start = o->len;
-  bool truncated = false;
-  bool canceled = false;
   if (pipe(p) != 0) return -1;
+  if (e->raw && fcntl(p[0], F_SETFL, O_NONBLOCK) < 0) {
+    close(p[0]); close(p[1]);
+    return -1;
+  }
   pid_t pid = fork();
   if (pid < 0) {
     close(p[0]);
@@ -6627,77 +6638,97 @@ static int shell_capture(edit_state * e, const char * dir, const char * cmd, out
     const char * shell = getenv("SHELL");
     if (shell == NULL || shell[0] == '\0') shell = "/bin/sh";
     char script[COMMAND_SIZE + 16];
-    snprintf(script, sizeof(script), "set +m\n%s", cmd);
+    snprintf(script, sizeof(script), "set +m\n%s", e->run_cmd);
     execl(shell, file_name(shell), "-ic", script, (char *) NULL);
     _exit(127);
   }
   setpgid(pid, pid);
 
   close(p[1]);
-  char buf[4096];
-  bool pipe_open = true;
-  while (pipe_open) {
-    fd_set set;
-    FD_ZERO(&set);
-    FD_SET(p[0], &set);
-    FD_SET(STDIN_FILENO, &set);
-    int maxfd = p[0] > STDIN_FILENO ? p[0] : STDIN_FILENO;
-    if (select(maxfd + 1, &set, NULL, NULL, NULL) <= 0) continue;
-
-    if (FD_ISSET(STDIN_FILENO, &set)) {
-      ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
-      for (ssize_t i = 0; i < n; i++) {
-        if (buf[i] != KEY_CTRL('g')) continue;
-        canceled = true;
-        kill(-pid, SIGKILL);
-        input_clear(e);
-        tcflush(STDIN_FILENO, TCIFLUSH);
-        break;
-      }
-    }
-    if (FD_ISSET(p[0], &set)) {
-      ssize_t n = read(p[0], buf, sizeof(buf));
-      if (n <= 0) {
-        pipe_open = false;
-        continue;
-      }
-      size_t got = o->len - start;
-      size_t keep = got < max ? max - got : 0;
-      if (keep > (size_t) n) keep = (size_t) n;
-      if (keep > 0) out_add(o, buf, keep);
-      if (! truncated && keep < (size_t) n) {
-        out_s(o, "\n[output truncated]\n");
-        truncated = true;
-      }
-    }
-  }
-  close(p[0]);
-  int status = 0;
-  if (waitpid(pid, &status, 0) < 0) return -1;
-  if (canceled) {
-    out_s(o, "\n[run canceled]\n");
-    return 130;
-  }
-  if (WIFEXITED(status)) return WEXITSTATUS(status);
-  if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
-  return -1;
+  e->run_pid = pid;
+  e->run_fd = p[0];
+  e->run_remaining = env_run_output_max();
+  e->run_truncated = false;
+  return 0;
 }
 
-static int show_run_buffer(edit_state * e, const char * text) {
-  int r = run_buffer(e);
-  if (r < 0) {
-    if (!reserve_buffer_slot(e, e->n_buffers)) return set_status(e, "cannot allocate buffer"), 0;
-    r = e->n_buffers++;
+// Follow the end in each output pane until its reader moves away.
+static void run_append(edit_state * e, const char * text, size_t n) {
+  int id = run_buffer(e);
+  if (id < 0) return;
+  buffer * b = &e->buffers[id];
+  size_t end = buffer_len(b);
+  if (buffer_insert(b, end, text, n)) return;
+  b->dirty = false;
+  for (int i = 0; i < e->n_panes; i++)
+    if (e->panes[i].buffer == id && e->panes[i].cursor == end)
+      e->panes[i].cursor += n;
+}
+
+// Read one chunk per frame so the editor stays usable while a command runs.
+static void run_poll(edit_state * e, bool cancel) {
+  if (!e->run_pid) return;
+  if (cancel) kill(-e->run_pid, SIGKILL);
+  if (e->run_fd >= 0) {
+    char buf[65536];
+    ssize_t n = cancel ? 0 : read(e->run_fd, buf, sizeof(buf));
+    if (n > 0) {
+      size_t keep = (size_t)n < e->run_remaining ? (size_t)n : e->run_remaining;
+      if (keep) run_append(e, buf, keep);
+      e->run_remaining -= keep;
+      if (keep < (size_t)n && !e->run_truncated) {
+        const char * msg = "\n[output truncated]\n";
+        run_append(e, msg, strlen(msg));
+        e->run_truncated = true;
+      }
+      return;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+    close(e->run_fd);
+    e->run_fd = -1;
   }
-  if (buffer_set_text(&e->buffers[r], "*run*", BUFFER_RUN, text) != 0)
-    return set_status(e, "run buffer failed"), 0;
-  save_pane_state(e);
-  active_pane(e)->buffer = r;
-  active_pane(e)->cursor = 0;
-  active_pane(e)->top = 0;
-  active_pane(e)->left_col = 0;
-  active_pane(e)->preferred_col = SIZE_MAX;
-  active_pane(e)->mark_active = false;
+  int status = 0;
+  pid_t done;
+  do done = waitpid(e->run_pid, &status, cancel || !e->raw ? 0 : WNOHANG);
+  while (done < 0 && errno == EINTR);
+  if (!done) return;
+  e->run_pid = 0;
+  int code = cancel ? 130 : done < 0 ? -1 : WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+  char message[64];
+  snprintf(message, sizeof(message), "\n%sexit %d\n", cancel ? "[run canceled]\n" : "", code);
+  run_append(e, message, strlen(message));
+  if (!status_busy(e)) set_status(e, "exit %d", code);
+}
+
+static int show_run_buffer(edit_state * e, const char * header) {
+  int source = e->active_pane, target = source;
+  if (e->n_panes == 1) {
+    // Terminal columns are typically half as wide as rows are tall.
+    struct winsize ws = {0};
+    bool pixels = !ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) && ws.ws_xpixel && ws.ws_ypixel;
+    bool tall = pixels ? ws.ws_ypixel >= ws.ws_xpixel : 2 * e->rows >= e->cols;
+    split_pane(e, tall ? LAYOUT_ROWS : LAYOUT_COLS);
+    if (e->n_panes == 2) target = 1;
+  } else {
+    int first = source + 1 < e->n_panes ? source + 1 : 0;
+    int limit = first ? e->n_panes : source;
+    int best = INT_MAX;
+    for (int i = first; i < limit; i++) {
+      pane_rect r = pane_area(e, i);
+      if (r.rows * r.cols < best) best = r.rows * r.cols, target = i;
+    }
+  }
+  int id = run_buffer(e);
+  if (id < 0) {
+    id = e->n_buffers;
+    if (!reserve_buffer_slot(e, id)) return -1;
+  }
+  if (buffer_set_text(&e->buffers[id], "*run*", BUFFER_RUN, header)) return -1;
+  if (id == e->n_buffers) e->n_buffers++;
+  clamp_panes(e, id);
+  e->active_pane = target;
+  leave_pane_buffer(e);
+  e->panes[target] = (pane){.buffer=id, .cursor=strlen(header), .preferred_col=SIZE_MAX};
   refresh_buffer_list(e);
   return 0;
 }
@@ -6705,38 +6736,32 @@ static int show_run_buffer(edit_state * e, const char * text) {
 static int run_submit(edit_state * e) {
   char path[PATH_SIZE];
   char dir[PATH_SIZE];
-  if (e->run_len == 0) {
-    e->run_prompt = false;
-    return set_status(e, "no command"), 0;
-  }
-  if (active_file_path(e, path, sizeof(path)) != 0) {
-    e->run_prompt = false;
-    return set_status(e, "no file"), 0;
-  }
-  if (save_modified_file(e, active_buffer(e)) != 0) {
-    e->run_prompt = false;
-    return 0;
-  }
-  if (run_config_save(path, e->run_cmd) != 0) {
-    e->run_prompt = false;
-    return set_status(e, "config failed"), 0;
-  }
-
   e->run_prompt = false;
+  e->footer[0] = 0;
+  if (!e->run_len) return set_status(e, "no command"), 0;
+  if (active_file_path(e, path, sizeof(path))) return set_status(e, "no file"), 0;
+  if (save_modified_file(e, active_buffer(e))) return 0;
+  if (run_config_save(path, e->run_cmd)) return set_status(e, "config failed"), 0;
   if (path_parent(path, dir, sizeof(dir)) != 0) return set_status(e, "path too long"), 0;
-  output o = {0};
-  out_f(&o, "dir: %s\ncmd: %s\n\n", dir, e->run_cmd);
-  int status = shell_capture(e, dir, e->run_cmd, &o);
-  out_f(&o, "\nexit %d\n", status);
-  show_run_buffer(e, o.data ? o.data : "");
-  free(o.data);
-  set_status(e, "exit %d", status);
+  time_t started = time(NULL);
+  char stamp[64], header[PATH_SIZE + COMMAND_SIZE + 128];
+  strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S %Z", localtime(&started));
+  snprintf(header, sizeof(header), "started: %s\ncmd: %s\ndir: %s\n\n", stamp, e->run_cmd, dir);
+  if (show_run_buffer(e, header)) return set_status(e, "cannot create output buffer"), 0;
+  if (run_start(e, dir)) {
+    snprintf(header, sizeof(header), "cannot start command: %s\n", strerror(errno));
+    run_append(e, header, strlen(header));
+    return set_status(e, "cannot start command"), 0;
+  }
+  set_status(e, "running (C-g cancels)");
+  while (!e->raw && e->run_pid) run_poll(e, false);
   return 0;
 }
 
 static int cmd_run(edit_state * e, int key) {
   char path[PATH_SIZE];
   (void) key;
+  if (e->run_pid) return set_status(e, "command running (C-g cancels)"), 0;
   if (active_file_path(e, path, sizeof(path)) != 0) return set_status(e, "no file"), 0;
   e->run_cmd[0] = '\0';
   int loaded = run_config_load(path, e->run_cmd, sizeof(e->run_cmd));
@@ -6887,6 +6912,7 @@ static void remove_buffer(edit_state *e, int dead, int next) {
     if (e->buffers[i].review_source == dead) e->buffers[i].review_source = -1;
     else if (e->buffers[i].review_source > dead) e->buffers[i].review_source--;
   }
+  if (e->buffers[dead].kind == BUFFER_RUN) run_poll(e, true);
   buffer_free(&e->buffers[dead]);
   memmove(e->buffers + dead, e->buffers + dead + 1,
           (size_t) (e->n_buffers - dead - 1) * sizeof(buffer));
@@ -7586,6 +7612,7 @@ static int cmd_quit(edit_state * e, int key) {
       (void) key;
       return 0;
     }
+  run_poll(e, true);
   if (session_enabled() && session_save(e)) return set_status(e, "session snapshot failed; quit cancelled"), 0;
   e->quit = true;
   (void) key;
@@ -7930,7 +7957,7 @@ bool edit_stream_open(edit_state *e, edit_stream *s) {
 
 bool edit_stream_write(edit_stream *s, const char *text, size_t len) {
   edit_state *e = s->editor;
-  if (session_closing || window_changed || input_wait(e, 0) ||
+  if (session_closing || window_changed || input_wait(e, 0, false) ||
       active_buffer(e) != s->document || buffer_changed(s->document)) return false;
   if (len) {
     pane *p = active_pane(e);
@@ -8327,6 +8354,7 @@ static int dispatch_key(edit_state * e, int key) {
     clear_prompt_mark(e);
     return set_status(e, "cancel"), 0;
   }
+  if (key == KEY_CTRL('g') && e->run_pid && !modal) { run_poll(e, true); return 0; }
   if (key == KEY_CTRL('g') || (key == KEY_ESC && active_buffer(e)->kind == BUFFER_HELP))
     return action_other(e), cmd_cancel(e, key);
   if (e->command_prompt) return command_dispatch(e, key);
@@ -8487,6 +8515,7 @@ static int tui(const char * path) {
   e.spell.live = true;
   while (! e.quit && !session_closing) {
     window_changed = 0;
+    run_poll(&e, false);
     auto_reload(&e);
 #ifdef EDIT_COMPLETION
     bool chatting = false;
@@ -8503,6 +8532,7 @@ static int tui(const char * path) {
     spell_service(&e, true);
     if (e.spell.redraw) continue;
     int timeout = status_timeout(&e);
+    if (e.run_pid && e.run_fd < 0 && (timeout < 0 || timeout > 40)) timeout = 40;
 #ifdef EDIT_COMPLETION
     if (chatting && (timeout < 0 || timeout > 40)) timeout = 40;
 #endif
@@ -8516,9 +8546,7 @@ static int tui(const char * path) {
         (timeout < 0 || timeout > 250)) timeout = 250;
     if (search_highlight_active(&e) && (timeout < 0 || SEARCH_BLINK_MS < timeout))
       timeout = SEARCH_BLINK_MS;
-    e.spell.waiting = true;
     key_event ev = read_key_event(&e, timeout);
-    e.spell.waiting = false;
     status_expire(&e);
     const char * action = "ignored";
     int key = ev.key;
@@ -8621,7 +8649,7 @@ static int tui(const char * path) {
     } else if (key == KEY_PASTE_START) {
       cmd_paste(&e);
       action = "paste";
-    } else if (fallback_context(&e, key) && input_wait(&e, 0)) {
+    } else if (fallback_context(&e, key) && input_wait(&e, 0, false)) {
       fast_insert(&e, key);
       action = "fast-insert";
     } else if (key != KEY_ESC && key != -1) {
@@ -8641,6 +8669,7 @@ static int tui(const char * path) {
     }
   }
 
+  run_poll(&e, true);
   int snapshot = !e.quit && session_enabled() ? session_save(&e) : 0;
   raw_off(&e);
   if (snapshot) fprintf(stderr, "edit: session snapshot failed\n");
