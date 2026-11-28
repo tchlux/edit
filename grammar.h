@@ -50,7 +50,7 @@ typedef struct {
   char markdown_fence;
   size_t block_comment;
   char string_interpolation;
-  size_t swift_hashes;
+  size_t swift_hashes, python_depth;
 } grammar;
 
 typedef struct {

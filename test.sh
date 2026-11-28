@@ -227,33 +227,35 @@ int main(int argc, char ** argv) {
     app.delegate = delegate;
     // Submit a gated command through the native Return key and inspect the live cells.
     NSString *home = [NSString stringWithUTF8String:getenv("HOME")];
-    NSString *job = [home stringByAppendingPathComponent:@"job.sh"];
-    [@"echo 12345\nuntil test -f release; do sleep 0.05; done\nexit 7\n"
+    NSString *job = [home stringByAppendingPathComponent:@"job.py"];
+    [@"import os, time\nassert os.tcgetpgrp(1) == os.getpgrp()\n"
+      @"print('flushed', flush=True)\nprint(12345)\n"
+      @"while not os.path.exists('release'): time.sleep(0.05)\nraise SystemExit(7)\n"
       writeToFile:job atomically:YES encoding:NSUTF8StringEncoding error:nil];
     EditTerminalView *run = [[EditTerminalView alloc] initWithPath:job];
     [run setFrameSize:NSMakeSize(520, 700)];
-    await_window(run, @"echo 12345");
-    [run sendKey:"\003xsh job.sh"];
+    await_window(run, @"import os");
+    [run sendKey:"\003xpython3 job.py"];
     [run keyDown:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
       modifierFlags:0 timestamp:0 windowNumber:0 context:nil characters:@"\r"
       charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36]];
     int first = run.rows / 2;
-    const char *expected[] = {"started: 20", "cmd: sh job.sh", "dir: ", "", "12345"};
+    const char *expected[] = {"started: 20", "cmd: python3 job.py", "dir: ", "", "flushed", "12345"};
     for (int stage = 0; stage < 2; stage++) {
       BOOL ready = NO;
       CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 4;
       while (!ready && CFAbsoluteTimeGetCurrent() < deadline) {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
-        ready = run.cursorVisible && [[run lineText:10] isEqualToString:@"echo 12345"];
+        ready = run.cursorVisible && [[run lineText:9] isEqualToString:@"import os"];
         if (stage == 0) {
-          for (int row = 0; row < 5 && ready; row++)
+          for (int row = 0; row < 6 && ready; row++)
             for (int col = 0; expected[row][col]; col++)
               if (run.cells[(first + row) * run.cols + col].ch != expected[row][col]) ready = NO;
-          cell number = run.cells[(first + 4) * run.cols];
-          ready = ready && number.fg[0] == 120 && number.fg[1] == 220 && number.fg[2] == 255;
+          cell number = run.cells[(first + 5) * run.cols];
+          ready = ready && number.fg[0] == 176 && number.fg[1] == 196 && number.fg[2] == 222;
         } else {
           for (int col = 0; col < 6 && ready; col++)
-            ready = run.cells[(first + 6) * run.cols + col].ch == "exit 7"[col];
+            ready = run.cells[(first + 7) * run.cols + col].ch == "exit 7"[col];
         }
       }
       assert(ready);
@@ -996,7 +998,7 @@ printf 'one' | cmp -s - "$out"
 esc=$(printf '\033')
 printf 'int tint = 42; // return 7\nchar *s = "hi";\n' > "$tmp"
 ./edit --render-color 4:80 "$tmp" > "$out"
-printf '%s[38;2;150;190;255mint%s[0m %s[38;2;255;215;95mtint%s[0m %s[38;2;224;224;224m=%s[0m %s[38;2;120;220;255m42%s[0m%s[38;2;224;224;224m;%s[0m %s[38;2;255;166;102m// return 7%s[0m\n%s[38;2;150;190;255mchar%s[0m %s[38;2;224;224;224m*%s[0m%s[38;2;255;215;95ms%s[0m %s[38;2;224;224;224m=%s[0m %s[38;2;170;255;170m"hi"%s[0m%s[38;2;224;224;224m;%s[0m\n\n' \
+printf '%s[38;2;152;251;152mint%s[0m %s[38;2;238;221;130mtint%s[0m %s[38;2;224;224;224m=%s[0m %s[38;2;176;196;222m42%s[0m%s[38;2;224;224;224m;%s[0m %s[38;2;255;127;36m// return 7%s[0m\n%s[38;2;152;251;152mchar%s[0m %s[38;2;224;224;224m*%s[0m%s[38;2;238;221;130ms%s[0m %s[38;2;224;224;224m=%s[0m %s[38;2;255;160;122m"hi"%s[0m%s[38;2;224;224;224m;%s[0m\n\n' \
   "$esc" "$esc" "$esc" "$esc" "$esc" "$esc" "$esc" "$esc" "$esc" "$esc" \
   "$esc" "$esc" "$esc" "$esc" "$esc" "$esc" "$esc" "$esc" "$esc" "$esc" \
   "$esc" "$esc" "$esc" "$esc" |
@@ -1015,104 +1017,113 @@ printf '%s[33mint%s[0m tint %s[33mreturn%s[0m\n\n' \
 
 printf '#include <stdio.h>\n#define LIMIT 16\n' > "$tmp"
 ./edit --render-color 4:80 "$tmp" > "$out"
-grep -F -q "$(printf '%s[38;2;255;215;95m#include%s[0m%s[38;2;116;150;200m <stdio.h>%s[0m' "$esc" "$esc" "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;255;215;95m#define%s[0m%s[38;2;116;150;200m LIMIT 16%s[0m' "$esc" "$esc" "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;238;221;130m#include%s[0m%s[38;2;176;196;222m <stdio.h>%s[0m' "$esc" "$esc" "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;238;221;130m#define%s[0m%s[38;2;176;196;222m LIMIT 16%s[0m' "$esc" "$esc" "$esc" "$esc")" "$out"
 
 printf 'printf "$(date +%%S)"\n' > "$tmp"
 ./edit --render-color 3:80 "$tmp" > "$out"
-grep -F -q "$(printf '%s[38;2;120;220;255mdate%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;176;196;222mdate%s[0m' "$esc" "$esc")" "$out"
 
 printf 'x = """\nline\n"""\n' > "$tmp"
 ./edit --render-color 5:80 "$tmp" > "$out"
-grep -F -q "$(printf '%s[38;2;170;255;170mline%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;255;160;122mline%s[0m' "$esc" "$esc")" "$out"
 
 printf 'print(f"{value + 1}")\n' > "$tmp"
 ./edit --render-color 3:80 "$tmp" > "$out"
-grep -F -q "$(printf '%s[38;2;255;150;170mf%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;120;220;255m1%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;127;255;212mf%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;176;196;222m1%s[0m' "$esc" "$esc")" "$out"
 
 printf 'x = r"raw"\n' > "$tmp"
 ./edit --render-color 3:80 "$tmp" > "$out"
-grep -F -q "$(printf '%s[38;2;255;150;170mr%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;127;255;212mr%s[0m' "$esc" "$esc")" "$out"
+
+# Builtins keep their Emacs faces in calls and interpolations; methods stay plain.
+printf '%s\n' 'print(dict(value=str(20)),' '      flush=True)' 's = f"{repr(obj.print())}"' > "$dir/faces.py"
+./edit --render-color 5:100 "$dir/faces.py" > "$out"
+for style in '0;255;255mprint' '176;196;222mdict' '176;196;222mstr' '176;196;222mrepr' '127;255;212mTrue'; do
+  grep -Fq "38;2;$style" "$out"
+done
+test "$(grep -Fc '0;255;255mprint' "$out")" = 1
+if grep -Fq '238;221;130mflush' "$out"; then exit 1; fi
 
 printf 'def foo():\n    return list()\n' > "$tmp"
 ./edit --render-color 4:80 "$tmp" > "$out"
-grep -F -q "$(printf '%s[38;2;120;255;255mdef%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;80;190;255mfoo%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;232;232;232mlist%s[0m' "$esc" "$esc")" "$out"
-if grep -F -q "$(printf '%s[38;2;80;190;255mlist%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
+grep -F -q "$(printf '%s[38;2;0;255;255mdef%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;135;206;250mfoo%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;224;224;224mlist%s[0m' "$esc" "$esc")" "$out"
+if grep -F -q "$(printf '%s[38;2;135;206;250mlist%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
 
 printf 'value: list = []\n' > "$tmp"
 ./edit --render-color 3:80 "$tmp" > "$out"
-grep -F -q "$(printf '%s[38;2;150;190;255mlist%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;152;251;152mlist%s[0m' "$esc" "$esc")" "$out"
 
 printf 'class Foo:\n    pass\nvalue = Path("x")\n' > "$tmp"
 ./edit --render-color 3:80 "$tmp" > "$out"
-grep -F -q "$(printf '%s[38;2;210;255;90mFoo%s[0m' "$esc" "$esc")" "$out"
-if grep -F -q "$(printf '%s[38;2;210;255;90mPath%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
+grep -F -q "$(printf '%s[38;2;152;251;152mFoo%s[0m' "$esc" "$esc")" "$out"
+if grep -F -q "$(printf '%s[38;2;152;251;152mPath%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
 
 printf 'answer: int = 42\nif answer == 42:\n    obj.answer = 1\ndef f(limit: int = 0): pass\n' > "$tmp"
 ./edit --render-color 6:80 "$tmp" > "$out"
-grep -F -q "$(printf '%s[38;2;255;215;95manswer%s[0m' "$esc" "$esc")" "$out"
-if grep -F -q "$(printf 'obj.%s[38;2;255;215;95manswer%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
-if grep -F -q "$(printf '%s[38;2;255;215;95mint%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
-if grep -F -q "$(printf '%s[38;2;255;215;95mlimit%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
+grep -F -q "$(printf '%s[38;2;238;221;130manswer%s[0m' "$esc" "$esc")" "$out"
+if grep -F -q "$(printf 'obj.%s[38;2;238;221;130manswer%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
+if grep -F -q "$(printf '%s[38;2;238;221;130mint%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
+if grep -F -q "$(printf '%s[38;2;238;221;130mlimit%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
 
 f90="$dir/sample.f90"
 printf 'MODULE demo\nUSE iso_fortran_env, ONLY: INT32\nIMPLICIT NONE\nINTEGER(KIND=INT32) :: value = SELECTED_INT_KIND(19)\nINTEGER(KIND=INT32) :: DO      ! dimension output\nTYPE, BIND(C) :: PROFILE_ENTRY\nREAL(KIND=REAL64) :: WALL_TIME\nEND TYPE PROFILE_ENTRY\nTYPE(PROFILE_ENTRY) :: PROFILE\nFUNCTION f(x) RESULT(y)\nREAL :: y\nIF (0.0_REAL32 .LT. 1.0_REAL32) y = x\nMASK = .FALSE.\nCALL g(MODEL(CONFIG%ASEV:CONFIG%AEEV), RANDOM_LENGTHS=.TRUE._C_BOOL)\nDO i = 1, 3\nEND DO\nEND FUNCTION f\n! this is and for prose\n' > "$f90"
 ./edit --render-color 20:100 "$f90" > "$out"
-grep -F -q "$(printf '%s[38;2;120;255;255mMODULE%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;120;255;255mUSE%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;120;255;255mIMPLICIT%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;150;190;255mINTEGER%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;120;255;255mFUNCTION%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;120;255;255mEND%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;232;232;232mSELECTED_INT_KIND%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;120;220;255m0.0_REAL32%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;120;255;255m.LT.%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;120;220;255m.FALSE.%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;120;220;255m.TRUE._C_BOOL%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;255;166;102m! this is and for prose%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;224;224;224m::%s[0m %s[38;2;120;255;175mDO%s[0m      %s[38;2;255;166;102m! dimension output%s[0m' "$esc" "$esc" "$esc" "$esc" "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;210;255;90mPROFILE_ENTRY%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;120;255;175mWALL_TIME%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;120;255;175mPROFILE%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;120;255;255mDO%s[0m i %s[38;2;224;224;224m=%s[0m' "$esc" "$esc" "$esc" "$esc")" "$out"
-if grep -F -q "$(printf '%s[38;2;120;255;255mis%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
-if grep -F -q "$(printf '%s[38;2;120;255;255mand%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
-if grep -F -q "$(printf '%s[38;2;120;255;255mfor%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
-if grep -F -q "$(printf ':: %s[38;2;120;255;255mDO%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
-if grep -F -q "$(printf 'CONFIG%%ASEV:%s[38;2;120;220;255mCONFIG%%AEEV%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
+grep -F -q "$(printf '%s[38;2;0;255;255mMODULE%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;0;255;255mUSE%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;0;255;255mIMPLICIT%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;152;251;152mINTEGER%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;0;255;255mFUNCTION%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;0;255;255mEND%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;224;224;224mSELECTED_INT_KIND%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;176;196;222m0.0_REAL32%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;0;255;255m.LT.%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;176;196;222m.FALSE.%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;176;196;222m.TRUE._C_BOOL%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;255;127;36m! this is and for prose%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;224;224;224m::%s[0m %s[38;2;238;221;130mDO%s[0m      %s[38;2;255;127;36m! dimension output%s[0m' "$esc" "$esc" "$esc" "$esc" "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;152;251;152mPROFILE_ENTRY%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;238;221;130mWALL_TIME%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;238;221;130mPROFILE%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;0;255;255mDO%s[0m i %s[38;2;224;224;224m=%s[0m' "$esc" "$esc" "$esc" "$esc")" "$out"
+if grep -F -q "$(printf '%s[38;2;0;255;255mis%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
+if grep -F -q "$(printf '%s[38;2;0;255;255mand%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
+if grep -F -q "$(printf '%s[38;2;0;255;255mfor%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
+if grep -F -q "$(printf ':: %s[38;2;0;255;255mDO%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
+if grep -F -q "$(printf 'CONFIG%%ASEV:%s[38;2;176;196;222mCONFIG%%AEEV%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
 
 md="$dir/sample.md"
 printf '# Title\n- item\n> quote\nSee [guide](https://example.com) and `code`.\n```\nreturn 0;\n```\nTODO: write docs\n' > "$md"
 ./edit --render-color 10:80 "$md" > "$out"
-grep -F -q "$(printf '%s[38;2;80;190;255m# Title%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;135;206;250m# Title%s[0m' "$esc" "$esc")" "$out"
 grep -F -q "$(printf '%s[38;2;224;224;224m-%s[0m item' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;255;166;102m>%s[0m quote' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;80;190;255mhttps://example.com%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;170;255;170m`code`%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;170;255;170mreturn 0;%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;255;150;170mTODO%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;255;127;36m>%s[0m quote' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;135;206;250mhttps://example.com%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;255;160;122m`code`%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;255;160;122mreturn 0;%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;127;255;212mTODO%s[0m' "$esc" "$esc")" "$out"
 
 printf '*word*\n**word**\n***word***\n*TODO*\n*open\n' > "$md"
 ./edit --render-color 7:80 "$md" > "$out"
-grep -F -q "$(printf '%s[38;2;255;140;255m*%s[0m%s[3mword%s[0m%s[38;2;255;140;255m*' "$esc" "$esc" "$esc" "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;255;140;255m**%s[0m%s[1mword%s[0m%s[38;2;255;140;255m**' "$esc" "$esc" "$esc" "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;255;140;255m***%s[0m%s[1;3mword%s[0m%s[38;2;255;140;255m***' "$esc" "$esc" "$esc" "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[3;38;2;255;150;170mTODO%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;221;160;221m*%s[0m%s[3mword%s[0m%s[38;2;221;160;221m*' "$esc" "$esc" "$esc" "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;221;160;221m**%s[0m%s[1mword%s[0m%s[38;2;221;160;221m**' "$esc" "$esc" "$esc" "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;221;160;221m***%s[0m%s[1;3mword%s[0m%s[38;2;221;160;221m***' "$esc" "$esc" "$esc" "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[3;38;2;127;255;212mTODO%s[0m' "$esc" "$esc")" "$out"
 if grep -F -q "$(printf '%s[3mopen' "$esc")" "$out"; then exit 1; fi
 
 txt="$dir/sample.txt"
 printf 'for class return\n- item\n> quote\nTODO: see https://example.com\n' > "$txt"
 ./edit --render-color 6:80 "$txt" > "$out"
 grep -F -q "$(printf '%s[38;2;224;224;224m-%s[0m item' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;255;166;102m>%s[0m quote' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;255;150;170mTODO%s[0m' "$esc" "$esc")" "$out"
-grep -F -q "$(printf '%s[38;2;80;190;255mhttps://example.com%s[0m' "$esc" "$esc")" "$out"
-if grep -F -q "$(printf '%s[38;2;120;255;255mfor%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
-if grep -F -q "$(printf '%s[38;2;120;255;255mreturn%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
-if grep -F -q "$(printf '%s[38;2;210;255;90mclass%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
+grep -F -q "$(printf '%s[38;2;255;127;36m>%s[0m quote' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;127;255;212mTODO%s[0m' "$esc" "$esc")" "$out"
+grep -F -q "$(printf '%s[38;2;135;206;250mhttps://example.com%s[0m' "$esc" "$esc")" "$out"
+if grep -F -q "$(printf '%s[38;2;0;255;255mfor%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
+if grep -F -q "$(printf '%s[38;2;0;255;255mreturn%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
+if grep -F -q "$(printf '%s[38;2;152;251;152mclass%s[0m' "$esc" "$esc")" "$out"; then exit 1; fi
 
 printf 'abc\n  def\n\tghi\n' > "$tmp"
 ./edit --render 5:12 "$tmp" > "$out"
@@ -1536,7 +1547,7 @@ printf 'one two one two\n\n\n' | cmp -s - "$out"
 
 printf '42 42\n' > "$tmp"
 ./edit --render-keys-color 3:40 "s42${enter}" "$tmp" > "$out"
-printf '%s[38;2;120;220;255m42%s[0m %s[38;2;120;220;255m42%s[0m\n\n' \
+printf '%s[38;2;176;196;222m42%s[0m %s[38;2;176;196;222m42%s[0m\n\n' \
   "$esc" "$esc" "$esc" "$esc" | cmp -s - "$out"
 
 printf 'one\ntwo\nthree\n' > "$tmp"
@@ -1847,7 +1858,7 @@ grep -F -q "$(printf 'a\033[0;38;2;224;224;224;48;2;32;32;32mbc')" "$out"
 
 printf 'multiline_str: str = """"\n' > "$tmp"
 python3 ./tui_view.py 4:100 '<raw><c-space><right>' "$tmp" > "$out"
-grep -F -q "$(printf '\033[0;38;2;224;224;224;48;2;32;32;32;7mm\033[0;38;2;224;224;224;48;2;32;32;32;38;2;255;215;95multiline_str')" "$out"
+grep -F -q "$(printf '\033[0;38;2;224;224;224;48;2;32;32;32;7mm\033[0;38;2;224;224;224;48;2;32;32;32;38;2;238;221;130multiline_str')" "$out"
 
 printf 'abc\n' > "$tmp"
 ./edit --render-keys 64:80 h "$tmp" > "$out"
@@ -2189,7 +2200,7 @@ grep -q '1:27.Wrap' "$out"
 
 printf 'int x\n' > "$tmp"
 python3 ./tui_view.py 4:40 '<raw>' "$tmp" > "$out"
-grep -F -q "$(printf '\033[0;38;2;224;224;224;48;2;32;32;32;38;2;150;190;255m')" "$out"
+grep -F -q "$(printf '\033[0;38;2;224;224;224;48;2;32;32;32;38;2;152;251;152m')" "$out"
 
 printf 'alpha\n' > "$tmp"
 python3 ./tui_view.py 5:40 '<rewrite><right>' "$tmp" > "$out"

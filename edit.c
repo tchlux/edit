@@ -51,6 +51,11 @@
 #include <sys/ioctl.h>
 #include <sys/time.h>
 #include <termios.h>
+#ifdef __APPLE__
+#include <util.h>
+#else
+#include <pty.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -149,7 +154,7 @@ typedef struct {
 } review_row;
 
 typedef struct { size_t pos, col; } column_point;
-typedef struct { size_t pos, block, swift_hashes; char quote, fence, interpolation; } syntax_point;
+typedef struct { size_t pos, block, swift_hashes, python_depth; char quote, fence, interpolation; } syntax_point;
 typedef struct { size_t start, next; bool full, newline; } wrap_point;
 
 struct buffer {
@@ -3516,6 +3521,7 @@ static syntax_point syntax_before(buffer * b, size_t end) {
   lexical.block_comment = state.block;
   lexical.string_interpolation = state.interpolation;
   lexical.swift_hashes = state.swift_hashes;
+  lexical.python_depth = state.python_depth;
   output line = {0};
   while (state.pos < end) {
     size_t stop = next_line(b, state.pos);
@@ -3528,6 +3534,7 @@ static syntax_point syntax_before(buffer * b, size_t end) {
     state.block = lexical.block_comment;
     state.interpolation = lexical.string_interpolation;
     state.swift_hashes = lexical.swift_hashes;
+    state.python_depth = lexical.python_depth;
     state.pos = stop;
     if (b->n_syntax && stop <= b->syntax[b->n_syntax - 1].pos) continue;
     if (b->n_syntax == b->syntax_cap) {
@@ -3922,6 +3929,7 @@ static size_t render_buffer_line(edit_state * e, output * o, buffer * b, pane * 
       e->grammar.block_comment = state.block;
       e->grammar.string_interpolation = state.interpolation;
       e->grammar.swift_hashes = state.swift_hashes;
+      e->grammar.python_depth = state.python_depth;
     }
     b->render_spans = malloc((n ? n : 1) * sizeof(*b->render_spans));
     if (b->render_spans) {
@@ -6611,29 +6619,23 @@ static int run_complete(edit_state * e, prompt_slot * s) {
 }
 
 static int run_start(edit_state * e, const char * dir) {
-  int p[2];
-  if (pipe(p) != 0) return -1;
-  if (e->raw && fcntl(p[0], F_SETFL, O_NONBLOCK) < 0) {
-    close(p[0]); close(p[1]);
-    return -1;
-  }
-  pid_t pid = fork();
-  if (pid < 0) {
-    close(p[0]);
-    close(p[1]);
-    return -1;
-  }
+  // Give the command a foreground terminal so programs line-buffer their output.
+  pane_rect pane = pane_area(e, e->active_pane);
+  struct winsize ws = {.ws_row = pane.rows, .ws_col = pane.cols};
+  int master;
+  pid_t pid = forkpty(&master, NULL, NULL, &ws);
+  if (pid < 0) return -1;
   if (pid == 0) {
-    setpgid(0, 0);
-    int nullfd = open("/dev/null", O_RDONLY);
-    if (nullfd >= 0) {
-      dup2(nullfd, STDIN_FILENO);
-      close(nullfd);
+    struct termios tty;
+    if (tcgetattr(STDOUT_FILENO, &tty) == 0) {
+      tty.c_oflag &= (tcflag_t)~OPOST;
+      tcsetattr(STDOUT_FILENO, TCSANOW, &tty);
     }
-    dup2(p[1], STDOUT_FILENO);
-    dup2(p[1], STDERR_FILENO);
-    close(p[0]);
-    close(p[1]);
+    // The output pane is read-only. Commands reading stdin still receive EOF.
+    int nullfd = open("/dev/null", O_RDONLY);
+    if (nullfd < 0 || dup2(nullfd, STDIN_FILENO) < 0) _exit(1);
+    close(nullfd);
+    setenv("TERM", "dumb", 1);
     if (chdir(dir) != 0) { perror(dir); _exit(1); }
     const char * shell = getenv("SHELL");
     if (shell == NULL || shell[0] == '\0') shell = "/bin/sh";
@@ -6642,11 +6644,12 @@ static int run_start(edit_state * e, const char * dir) {
     execl(shell, file_name(shell), "-ic", script, (char *) NULL);
     _exit(127);
   }
-  setpgid(pid, pid);
-
-  close(p[1]);
   e->run_pid = pid;
-  e->run_fd = p[0];
+  e->run_fd = master;
+  if (e->raw && fcntl(master, F_SETFL, O_NONBLOCK) < 0) {
+    run_poll(e, true);
+    return -1;
+  }
   e->run_remaining = env_run_output_max();
   e->run_truncated = false;
   return 0;
@@ -6668,7 +6671,7 @@ static void run_append(edit_state * e, const char * text, size_t n) {
 // Read one chunk per frame so the editor stays usable while a command runs.
 static void run_poll(edit_state * e, bool cancel) {
   if (!e->run_pid) return;
-  if (cancel) kill(-e->run_pid, SIGKILL);
+  if (cancel && kill(-e->run_pid, SIGKILL) < 0) kill(e->run_pid, SIGKILL);
   if (e->run_fd >= 0) {
     char buf[65536];
     ssize_t n = cancel ? 0 : read(e->run_fd, buf, sizeof(buf));
@@ -7739,6 +7742,7 @@ static int spell_target(edit_state * e) {
   g.triple_quote = state.quote; g.markdown_fence = state.fence;
   g.block_comment = state.block; g.string_interpolation = state.interpolation;
   g.swift_hashes = state.swift_hashes;
+  g.python_depth = state.python_depth;
   int count = grammar_highlight(&g, b->path, line, len, spans, len < INT_MAX ? (int)len : INT_MAX);
   bool found = false;
   for (size_t offset = 0; offset < len;) {

@@ -82,22 +82,22 @@ static int _parse(grammar * g, char * line) {
 void grammar_load_default(grammar * g) {
   memset(g, 0, sizeof(*g));
   g->is_default = 1;
-  _style(g, "comment", "38;2;255;166;102");
-  _style(g, "string", "38;2;170;255;170");
-  _style(g, "stringtag", "38;2;255;150;170");
-  _style(g, "number", "38;2;120;220;255");
-  _style(g, "keyword", "38;2;120;255;255");
-  _style(g, "type", "38;2;150;190;255");
-  _style(g, "class", "38;2;210;255;90");
-  _style(g, "function", "38;2;80;190;255");
-  _style(g, "call", "38;2;232;232;232");
-  _style(g, "builtin", "38;2;120;220;255");
-  _style(g, "constant", "38;2;255;150;170");
-  _style(g, "preproc", "38;2;255;215;95");
-  _style(g, "preprocarg", "38;2;116;150;200");
-  _style(g, "decorator", "38;2;255;140;255");
-  _style(g, "variable", "38;2;120;255;175");
-  _style(g, "assign", "38;2;255;215;95");
+  _style(g, "comment", "38;2;255;127;36");
+  _style(g, "string", "38;2;255;160;122");
+  _style(g, "stringtag", "38;2;127;255;212");
+  _style(g, "number", "38;2;176;196;222");
+  _style(g, "keyword", "38;2;0;255;255");
+  _style(g, "type", "38;2;152;251;152");
+  _style(g, "class", "38;2;152;251;152");
+  _style(g, "function", "38;2;135;206;250");
+  _style(g, "call", "38;2;224;224;224");
+  _style(g, "builtin", "38;2;176;196;222");
+  _style(g, "constant", "38;2;127;255;212");
+  _style(g, "preproc", "38;2;238;221;130");
+  _style(g, "preprocarg", "38;2;176;196;222");
+  _style(g, "decorator", "38;2;221;160;221");
+  _style(g, "variable", "38;2;238;221;130");
+  _style(g, "assign", "38;2;238;221;130");
   _style(g, "operator", "38;2;224;224;224");
 }
 
@@ -398,12 +398,28 @@ static void _command_subs(grammar * g, const char * line, size_t len,
   }
 }
 
+// Emacs Python mode gives print and exec the keyword face and other builtins blue.
+static const char * _python_name(grammar * g, const char * line, size_t i, size_t j) {
+  size_t prev = i;
+  while (prev && isspace((unsigned char)line[prev-1])) prev--;
+  if (prev && line[prev-1] == '.') return NULL;
+  const char * word = line + i;
+  size_t n = j - i;
+  if (_word_in("and as assert async await break class continue def del elif else except "
+               "finally for from global if import in is lambda nonlocal not or pass raise "
+               "return try while with yield print exec", word, n)) return _sgr(g, "keyword");
+  if (_word_in("True False None Ellipsis NotImplemented __debug__", word, n)) return _sgr(g, "constant");
+  if (_word_in("abs aiter all anext any ascii bin bool breakpoint bytearray bytes callable chr "
+               "classmethod compile complex delattr dict dir divmod enumerate eval filter float "
+               "format frozenset getattr globals hasattr hash help hex id input int isinstance "
+               "issubclass iter len list locals map max memoryview min next object oct open ord "
+               "pow property range repr reversed round set setattr slice sorted staticmethod str "
+               "sum super tuple type vars zip __import__", word, n)) return _sgr(g, "builtin");
+  return NULL;
+}
+
 static void _code_expr(grammar * g, const char * line, size_t len,
                        size_t start, size_t end, const char ** sgrs) {
-  const char * keywords =
-    "if else for while return def class import from as in is and or not";
-  const char * builtins = "len range enumerate zip map filter print isinstance super";
-  const char * constants = "True False None";
   _clear(sgrs, len, start, end);
   for (size_t i = start; i < end;) {
     if (line[i] == '"' || line[i] == '\'') {
@@ -417,10 +433,7 @@ static void _code_expr(grammar * g, const char * line, size_t len,
     } else if (_word_start(line[i])) {
       size_t j = i + 1;
       while (j < end && _word_char(line[j])) j++;
-      const char * sgr = _word_in(keywords, line + i, j - i) ? _sgr(g, "keyword") :
-        _word_in(builtins, line + i, j - i) ? _sgr(g, "builtin") :
-        _word_in(constants, line + i, j - i) ? _sgr(g, "constant") :
-        _after_class(line, i) ? _sgr(g, "class") : NULL;
+      const char * sgr = _python_name(g, line, i, j);
       if (sgr != NULL) _paint(sgrs, len, i, j, sgr);
       i = j;
     } else {
@@ -675,7 +688,7 @@ static void _fortran_highlight(grammar * g, const char * line, size_t len,
 }
 
 static void _default_highlight(grammar * g, const char * line, size_t len,
-                               const char ** sgrs) {
+                               const char ** sgrs, int python) {
   const char * keywords =
     "if else for while do switch case default break continue return goto sizeof "
     "typedef struct union enum static extern const volatile inline def class "
@@ -709,17 +722,17 @@ static void _default_highlight(grammar * g, const char * line, size_t len,
     i0 = j;
   }
 
-  if (i0 == 0 && _preproc(line, len, &start, &end)) {
+  if (!python && i0 == 0 && _preproc(line, len, &start, &end)) {
     _paint(sgrs, len, start, end, _sgr(g, "preproc"));
     _paint(sgrs, len, end, len, _sgr(g, "preprocarg"));
     return;
   }
 
   for (size_t i = i0; i < len;) {
-    if (line[i] == '/' && i + 1 < len && line[i+1] == '/') {
+    if (!python && line[i] == '/' && i + 1 < len && line[i+1] == '/') {
       _paint(sgrs, len, i, len, _sgr(g, "comment"));
       return;
-    } else if (line[i] == '/' && i + 1 < len && line[i+1] == '*') {
+    } else if (!python && line[i] == '/' && i + 1 < len && line[i+1] == '*') {
       size_t j = i + 2;
       while (j + 1 < len && !(line[j] == '*' && line[j+1] == '/')) j++;
       if (j + 1 < len) {
@@ -748,7 +761,7 @@ static void _default_highlight(grammar * g, const char * line, size_t len,
       _paint(sgrs, len, i, j, _sgr(g, "string"));
       if (s < i) _paint(sgrs, len, s, i, _sgr(g, "stringtag"));
       if (fstring) _fstring_exprs(g, line, len, i, j, sgrs);
-      if (line[i] == '"') _command_subs(g, line, len, i, j, sgrs);
+      if (!python && line[i] == '"') _command_subs(g, line, len, i, j, sgrs);
       i = j;
     } else if (line[i] == '@' && i + 1 < len && _word_start(line[i+1])) {
       size_t j = i + 2;
@@ -771,16 +784,17 @@ static void _default_highlight(grammar * g, const char * line, size_t len,
     } else if (isdigit((unsigned char) line[i]) &&
                (i == 0 || !_word_char(line[i-1]))) {
       size_t j = _number_end(line, len, i);
-      if (j == len || !_word_char(line[j])) _paint(sgrs, len, i, j, _sgr(g, "number"));
+      if (!python && (j == len || !_word_char(line[j]))) _paint(sgrs, len, i, j, _sgr(g, "number"));
       i = j;
     } else if (_word_start(line[i])) {
       size_t j = i + 1;
       while (j < len && _word_char(line[j])) j++;
       const char * sgr = NULL;
-      if (_word_in(keywords, line + i, j - i)) sgr = _sgr(g, "keyword");
-      else if (_assignment_ahead(line, len, i, j)) sgr = _sgr(g, "assign");
+      if (!python && _word_in(keywords, line + i, j - i)) sgr = _sgr(g, "keyword");
+      else if ((!python || (!g->python_depth && i == _lead(line, len))) && _assignment_ahead(line, len, i, j)) sgr = _sgr(g, "assign");
       else if (_after_class(line, i)) sgr = _sgr(g, "class");
       else if (_after_def(line, i)) sgr = _sgr(g, "function");
+      else if (python) sgr = _python_name(g, line, i, j);
       else if (_call_ahead(line, len, j)) sgr = _sgr(g, "call");
       else if (_word_in(types, line + i, j - i)) sgr = _sgr(g, "type");
       else if (_word_in(builtins, line + i, j - i)) sgr = _sgr(g, "builtin");
@@ -1078,7 +1092,13 @@ void grammar_advance(grammar * g, const char * path, const char * line,
         _spell_string(line, i + 1, closed ? j - 1 : j, interpolation, attrs);
         i = j;
       }
-    } else i++;
+    } else {
+      if (python && line[i]) {
+        if (strchr("([{", line[i])) g->python_depth++;
+        else if (g->python_depth && strchr(")]}", line[i])) g->python_depth--;
+      }
+      i++;
+    }
   }
 }
 
@@ -1101,7 +1121,7 @@ int grammar_highlight(grammar * g, const char * path, const char * line,
   else if (g->is_default && _fortran_path(path))
     _fortran_highlight(g, line, len, sgrs);
   else if (g->is_default)
-    _default_highlight(g, line, len, sgrs);
+    _default_highlight(g, line, len, sgrs, _suffix(path, ".py") || _suffix(path, ".pyw"));
   for (int i = 0; !g->is_default && i < g->n_rules; i++) {
     const char * sgr = _sgr(g, g->rules[i].scope);
     int prose = !strcmp(g->rules[i].scope, "comment") || !strcmp(g->rules[i].scope, "string");

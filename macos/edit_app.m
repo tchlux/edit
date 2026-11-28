@@ -664,7 +664,7 @@ static bool cell_same_text(cell *a, cell *b) {
   NSNumber *key = @(rgb_key(rgb));
   NSColor *color = _colorCache[key];
   if (!color) {
-    color = [NSColor colorWithCalibratedRed:rgb[0] / 255.0 green:rgb[1] / 255.0 blue:rgb[2] / 255.0 alpha:1.0];
+    color = [NSColor colorWithSRGBRed:rgb[0] / 255.0 green:rgb[1] / 255.0 blue:rgb[2] / 255.0 alpha:1.0];
     _colorCache[key] = color;
   }
   return color;
@@ -692,7 +692,7 @@ static bool cell_same_text(cell *a, cell *b) {
 
 - (void)drawRect:(NSRect)dirtyRect {
   NSSize size = [self cellSize];
-  [[NSColor colorWithCalibratedRed:32 / 255.0 green:32 / 255.0 blue:32 / 255.0 alpha:1] setFill];
+  [[NSColor colorWithSRGBRed:32 / 255.0 green:32 / 255.0 blue:32 / 255.0 alpha:1] setFill];
   NSRectFill(dirtyRect);
 
   unichar *chars = malloc((size_t)_cols * sizeof(unichar));

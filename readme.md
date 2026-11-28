@@ -249,7 +249,8 @@ to exercise Light against temporary source files.
   a line to `~/.edit/config` with `run-default`, a tab, and the command
   (for example, `python3`). The cursor starts after a space, ready for an argument.
 - `*run*` shows the local start time, command, and working directory, then
-  streams highlighted output. `C-g` cancels a running command. A single pane
+  streams highlighted output from a dedicated terminal. Python prints appear
+  line by line. `C-g` cancels a running command. A single pane
   splits below in a tall window or to the right in a wide one. With several
   panes, Edit uses the smallest pane after the source in `C-x o` order.
   Ties go to the first match, and the search wraps when the source is last.
@@ -297,11 +298,13 @@ where the important thing is to see exactly what the editor would show.
 
 ## HIGHLIGHTING
 
-`edit` includes default highlighting for C, Swift, Fortran, shell, Python-ish
-text, Markdown, and plain text. Code files color comments, strings, numbers,
+`edit` includes default highlighting for C, Swift, Fortran, shell, Python,
+Markdown, and plain text. Code files color comments, strings, numbers,
 keywords, types, builtins, constants, preprocessor lines, decorators, variables,
 operators, shell command substitutions, Python triple-quoted strings, and
-f-string expressions.
+f-string expressions. The default palette follows Emacs on a dark background.
+Python uses cyan for keywords and `print`, light steel blue for builtins such
+as `dict` and `str`, light salmon for strings, and aquamarine for constants.
 
 Swift (`.swift`) highlights declarations, attributes, compiler directives,
 nested block comments, and ordinary, multiline, and raw strings.

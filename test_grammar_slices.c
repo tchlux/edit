@@ -56,7 +56,7 @@ static void compare(grammar *initial, const char *path, const char *text,
   }
   assert(g.triple_quote == h.triple_quote && g.block_comment == h.block_comment);
   assert(g.markdown_fence == h.markdown_fence && g.string_interpolation == h.string_interpolation);
-  assert(g.swift_hashes == h.swift_hashes);
+  assert(g.swift_hashes == h.swift_hashes && g.python_depth == h.python_depth);
   free(slice); free(copy);
 }
 
