@@ -1119,7 +1119,10 @@ static bool cell_same_text(cell *a, cell *b) {
   [commands addItem:[NSMenuItem separatorItem]];
 
   [self addCommand:@"Run Command    C-c x" bytes:"\003x" length:2 to:commands];
-  [self addCommand:@"Start Suggested Changes    C-c e" bytes:"\003e" length:2 to:commands];
+  [self addCommand:@"Insert Print    C-c i" bytes:"\003i" length:2 to:commands];
+  [self addCommand:@"Print Location    C-c e" bytes:"\003e" length:2 to:commands];
+  [self addCommand:@"Print Variable    C-c v" bytes:"\003v" length:2 to:commands];
+  [self addCommand:@"Start Suggested Changes    C-c C-e" bytes:"\003\005" length:2 to:commands];
   [self addCommand:@"Create/Edit Comment    C-c c" bytes:"\003c" length:2 to:commands];
   [self addCommand:@"Delete Nearest Comment    C-c d" bytes:"\003d" length:2 to:commands];
   [self addCommand:@"Show/Hide Comments    C-c ]" bytes:"\003]" length:2 to:commands];

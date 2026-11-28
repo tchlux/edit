@@ -255,9 +255,17 @@ to exercise Light against temporary source files.
   panes, Edit uses the smallest pane after the source in `C-x o` order.
   Ties go to the first match, and the search wraps when the source is last.
 
+### Print Statements
+
+- `C-c i` inserts an empty print statement and places the cursor inside the quotes.
+- `C-c e` includes the filename and line number, ready for a message.
+- `C-c v` prompts for a variable or expression and prints its label and value.
+  These shortcuts support Python, JavaScript, C, C++, and Fortran. In C,
+  choose the matching printf format (Enter accepts `%d` for an integer).
+
 ### Suggested Changes
 
-- `C-c e` starts Suggested Changes mode. The original file is left untouched.
+- `C-c C-e` starts Suggested Changes mode. The original file is left untouched.
 - `C-x C-s` saves the proposed document and comments to `file.edits`.
 - `C-c c` edits the comment under the cursor. Outside a comment, it creates one
   for the selection or current line and starts Suggested Changes if needed.

@@ -436,7 +436,7 @@ with tempfile.TemporaryDirectory() as directory:
         proc, fd = launch(source)
         wait(b"C-h help")
         # Start review manually and leave an existing suggestion below the selected declaration.
-        os.write(fd, b"\x03e\x1b>// prior review\r" + select_failure + b"\x1bxchat-annotate\r")
+        os.write(fd, b"\x03\x05\x1b>// prior review\r" + select_failure + b"\x1bxchat-annotate\r")
         wait(b"chat finished", 210 if live else 10)
         os.write(fd, b"\x18o\x18\x13")
         wait(b"saved")

@@ -2713,9 +2713,28 @@ python3 ./tui_view.py 12:28 '<c-c>^w<right><right><right><right><right><right><r
 tail -n 1 "$out" > "$tmp.head"
 cmp -s "$tmp.expected" "$tmp.head"
 
+# Exercise the print shortcuts through the terminal and check the saved source.
+printf 'if True:\n    \n    \n    \n' > "$dir/example.py"
+python3 ./tui_view.py 9:90 '^n^e<c-c>ihello^n^e<c-c>ehere^n^e<c-c>v<paste>items["x"]</paste>
+^x^s' "$dir/example.py" > "$out"
+cat <<'PY' | cmp - "$dir/example.py"
+if True:
+    print("hello", flush=True)
+    print("example.py Line 3: here", flush=True)
+    print("items[\"x\"]: ", items["x"], flush=True)
+PY
+: > "$dir/example.c"
+python3 ./tui_view.py 8:80 '<c-c>vvalue
+%zu
+^x^s' "$dir/example.c" > "$out"
+printf '%s' 'fprintf(stderr, "value: %zu\n", (value));' | cmp - "$dir/example.c"
+./edit --render-keys 6:80 'Ci/CvXgxs' "$dir/example.c" > "$out"
+printf '%s' 'fprintf(stderr, "value: %zu\n", (value));' | cmp - "$dir/example.c"
+
+suggested_keys=$(printf 'C\005')
 review="$dir/review.txt"
 printf 'alpha\nbeta\n' > "$review"
-./edit --render-keys 7:60 'CeXCcok
+./edit --render-keys 7:60 "$suggested_keys"'XCcok
 xs' "$review" > "$out"
 printf 'alpha\nbeta\n' | cmp -s - "$review"
 grep -q '^EDIT-SUGGESTIONS 2$' "$review.edits"
@@ -2732,7 +2751,7 @@ grep -q 'Xalpha' "$out"
 printf 'Xalpha\nbeta\n' | cmp -s - "$review"
 test ! -e "$review.edits"
 
-./edit --render-keys 7:60 'CeYxs' "$review" > "$out"
+./edit --render-keys 7:60 "$suggested_keys"'Yxs' "$review" > "$out"
 printf 'Xalpha\nbeta\n' | cmp -s - "$review"
 ./edit --render-keys 7:60 'Cr' "$review" > "$out"
 printf 'Xalpha\nbeta\n' | cmp -s - "$review"
@@ -2751,7 +2770,7 @@ grep -q '1:26.Wrap' "$out"
 
 compose="$dir/comment-compose.txt"
 printf 'alpha\n' > "$compose"
-./edit --render-keys 7:23 'CeCcijkmotuwyzijkmotuwyzijkmotuwyzijkmotuwyzijkmotuwyz' "$compose" > "$out"
+./edit --render-keys 7:23 "$suggested_keys"'Ccijkmotuwyzijkmotuwyzijkmotuwyzijkmotuwyzijkmotuwyz' "$compose" > "$out"
 grep -q '^otuwyzijkmotuwyzijkmotu' "$out"
 grep -q '^wyzijkmotuwyz|$' "$out"
 
@@ -2944,7 +2963,7 @@ grep -q '^comments 1$' "$compose.edits"
 grep -q '^nXew$' "$compose.edits"
 
 printf 'abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\n' > "$review"
-./edit --render-keys 20:30 'CeXCcok
+./edit --render-keys 20:30 "$suggested_keys"'XCcok
 xs' "$review" > "$out"
 python3 ./tui_view.py 20:30 '<c-c>^w<c-c>^w' "$review" > "$out"
 test "$(grep -c 'ok' "$out")" = 1
@@ -2952,7 +2971,7 @@ grep -q 'Selected' "$out"
 
 review_wrap="$dir/review-wrap.txt"
 printf 'alpha\n' > "$review_wrap"
-./edit --render-keys 14:30 'CeXCcijkmotuwyzijkmotuwyzijkmotuwyz
+./edit --render-keys 14:30 "$suggested_keys"'XCcijkmotuwyzijkmotuwyzijkmotuwyz
 xs' "$review_wrap" > "$out"
 python3 ./tui_view.py 14:29 '<c-c>^w<c-c>^w' "$review_wrap" > "$out"
 grep -q 'ijkmotuwyzij' "$out"
@@ -2961,12 +2980,12 @@ grep -q 'uwyz' "$out"
 
 comment_mark="$dir/comment-mark.txt"
 printf 'alpha\n' > "$comment_mark"
-./edit --render-keys 8:50 $'Ce@ffCcok\n\027xs' "$comment_mark" > "$out"
+./edit --render-keys 8:50 "$suggested_keys"$'@ffCcok\n\027xs' "$comment_mark" > "$out"
 grep -q '^proposed 6$' "$comment_mark.edits"
 
 comment_align="$dir/comment-align.txt"
 printf 'one\ntwo\nthree\n' > "$comment_align"
-./edit --render-keys 12:60 'Ce@ffCcfirst
+./edit --render-keys 12:60 "$suggested_keys"'@ffCcfirst
 nn@ffCcsecond
 xs' "$comment_align" > "$out"
 python3 ./tui_view.py 12:60 '^n^n' "$comment_align" > "$out"
@@ -2977,7 +2996,7 @@ sed -n '1p' "$out" | grep -q '##.1..Comment'
 # The nearest selected character controls both sidebar and source highlighting.
 comment_nearest="$dir/comment-nearest.txt"
 printf 'abcdefghijklmnopqrst----123456789\n' > "$comment_nearest"
-./edit --render-keys 12:100 "Ce@$(printf 'f%.0s' $(seq 1 20))Cc111
+./edit --render-keys 12:100 "${suggested_keys}@$(printf 'f%.0s' $(seq 1 20))Cc111
 $(printf 'f%.0s' $(seq 1 4))@$(printf 'f%.0s' $(seq 1 9))Cc222
 xs" "$comment_nearest" > "$out"
 python3 ./tui_view.py 12:100 "$(printf '^f%.0s' $(seq 1 21))" "$comment_nearest" > "$out"
@@ -3012,7 +3031,7 @@ python3 ./tui_view.py 12:100 '^xo<c-c>]' "$comment_nearest" > "$out"
 if grep -q '\*Suggested.Changes\*' "$out"; then exit 1; fi
 comment_overlap="$dir/comment-overlap.txt"
 printf 'abcdefghijklmnopqrst----123456789\n' > "$comment_overlap"
-./edit --render-keys 12:100 "Ce@$(printf 'f%.0s' $(seq 1 10))Cc111
+./edit --render-keys 12:100 "${suggested_keys}@$(printf 'f%.0s' $(seq 1 10))Cc111
 $(printf 'b%.0s' $(seq 1 5))@$(printf 'f%.0s' $(seq 1 15))Cc222
 xs" "$comment_overlap" > "$out"
 ./edit --render-keys-color 5:100 "$(printf 'f%.0s' $(seq 1 23))" "$comment_overlap" > "$out"
@@ -3080,11 +3099,11 @@ cmp -s "$tmp.expected" "$recent"
 # Reviews retain long text and sections after the old 256-row limit.
 printf 'alpha\n' > "$dir/long-review.txt"
 review_text="$(printf '%0350d' 0)REVIEWTAIL"
-python3 ./tui_view.py 20:120 "<c-c>e<paste>$review_text</paste>^x^s" "$dir/long-review.txt" > "$out"
+python3 ./tui_view.py 20:120 "<c-c>^e<paste>$review_text</paste>^x^s" "$dir/long-review.txt" > "$out"
 python3 ./tui_view.py 20:120 '' "$dir/long-review.txt" > "$out"
 grep -q 'EWTAILalpha' "$out"
 grep -q 'REVIEWTA' "$out"
-review_keys=Ce
+review_keys=$suggested_keys
 review_move=
 i=0
 : > "$dir/many-reviews.txt"

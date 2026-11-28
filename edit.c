@@ -45,6 +45,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/wait.h>
 #include <sys/select.h>
 #include <sys/stat.h>
@@ -119,6 +120,7 @@ enum { TRACK_SAME, TRACK_INSERT, TRACK_DELETE };
 enum { LAYOUT_ROWS, LAYOUT_COLS };
 enum { LAYOUT_LEAF = -1 };
 enum { BUFFER_FILE, BUFFER_SCRATCH, BUFFER_LIST, BUFFER_HELP, BUFFER_RUN, BUFFER_FIND, BUFFER_REVIEW, BUFFER_SPELL };
+enum { INPUT_NONE, INPUT_LINE, INPUT_VARIABLE, INPUT_C_FORMAT };
 enum { ACTION_OTHER, ACTION_KILL, ACTION_YANK };
 
 typedef struct {
@@ -381,10 +383,10 @@ struct edit_state {
   char run_cmd[COMMAND_SIZE];
   size_t run_len;
   size_t run_pos;
-  bool goto_prompt;
-  char goto_line[STATUS_SIZE];
-  size_t goto_len;
-  size_t goto_pos;
+  int input_prompt;
+  char input_text[COMMAND_SIZE], print_variable[COMMAND_SIZE];
+  size_t input_len;
+  size_t input_pos;
   bool comment_prompt, comment_started_review;
   bool review_expand_pending;
   bool mouse_down;
@@ -1387,7 +1389,7 @@ void set_status(edit_state * e, const char * fmt, ...) {
 
 static bool status_busy(edit_state * e) {
   return e->footer[0] || e->debug_note_prompt || e->find_prompt || e->switch_default >= 0 ||
-    e->command_prompt || e->run_prompt || e->goto_prompt || e->search_prompt ||
+    e->command_prompt || e->run_prompt || e->input_prompt || e->search_prompt ||
     e->replace_phase || e->prefix;
 }
 
@@ -4257,9 +4259,11 @@ static bool active_prompt_slot(edit_state * e, prompt_slot * s) {
                        &e->run_pos, sizeof(e->run_cmd)};
     return true;
   }
-  if (e->goto_prompt) {
-    *s = (prompt_slot){"goto line: ", e->goto_line, &e->goto_len,
-                       &e->goto_pos, sizeof(e->goto_line)};
+  if (e->input_prompt) {
+    const char * label = e->input_prompt == INPUT_VARIABLE ? "Variable name: " :
+                         e->input_prompt == INPUT_C_FORMAT ? "C format [%d]: " : "goto line: ";
+    *s = (prompt_slot){label, e->input_text, &e->input_len,
+                       &e->input_pos, sizeof(e->input_text)};
     return true;
   }
   if (e->search_prompt) {
@@ -5983,7 +5987,7 @@ static bool fallback_text_byte(char c) {
 static bool fallback_context(edit_state * e, int key) {
   return key >= 32 && key < 127 && e->prefix == 0 && ! e->find_prompt && e->switch_default < 0 &&
     (!e->spell.choosing || e->spell.native) &&
-    ! e->command_prompt && ! e->comment_prompt && ! e->run_prompt && ! e->goto_prompt &&
+    ! e->command_prompt && ! e->comment_prompt && ! e->run_prompt && ! e->input_prompt &&
     ! e->search_prompt && ! e->replace_phase &&
     ! e->debug_recording && ! e->debug_note_prompt &&
     active_buffer(e)->kind != BUFFER_LIST && ! read_only_buffer(active_buffer(e));
@@ -6011,7 +6015,7 @@ static bool arrow_key(int key) {
 
 static bool arrow_batch_context(edit_state * e, int key) {
   return e->batch_arrows && arrow_key(key) && e->prefix == 0 && ! e->find_prompt && e->switch_default < 0 &&
-    ! e->command_prompt && ! e->run_prompt && ! e->goto_prompt && ! e->search_prompt && ! e->replace_phase &&
+    ! e->command_prompt && ! e->run_prompt && ! e->input_prompt && ! e->search_prompt && ! e->replace_phase &&
     ! e->debug_recording && ! e->debug_note_prompt;
 }
 
@@ -7236,26 +7240,113 @@ static int cmd_replace(edit_state * e, int key) {
   return 0;
 }
 
-static int cmd_goto_line(edit_state * e, int key) {
-  e->goto_prompt = true;
+static int start_input(edit_state * e, int prompt) {
+  e->input_prompt = prompt;
   e->prompt_overflow = NULL;
-  e->goto_len = 0;
-  e->goto_pos = 0;
-  e->goto_line[0] = '\0';
+  e->footer[0] = '\0';
+  e->input_len = e->input_pos = 0;
+  e->input_text[0] = '\0';
   clear_prompt_mark(e);
-  set_status(e, "goto line: ");
+  prompt_slot slot;
+  active_prompt_slot(e, &slot);
+  set_status(e, "%s", slot.label);
+  return 0;
+}
+
+static int cmd_goto_line(edit_state * e, int key) {
   (void) key;
+  return start_input(e, INPUT_LINE);
+}
+
+static int cmd_print(edit_state * e, int key) {
+  enum { PYTHON, JS, C, CPP, FORTRAN };
+  static const struct {
+    const char * extensions[7], * open, * message_end, * value_end;
+  } forms[] = {
+    [PYTHON] = {{"py"}, "print(\"", "\", flush=True)", ": \", %s, flush=True)"},
+    [JS] = {{"js", "jsx", "mjs", "cjs"}, "console.log(\"", "\");", ":\", %s);"},
+    [C] = {{"c", "h"}, "fputs(\"", "\\n\", stderr);", ": %s\\n\", (%s));"},
+    [CPP] = {{"cpp", "cc", "cxx", "hpp", "hh", "hxx"}, "std::cerr << \"",
+             "\" << std::endl;", ": \" << (%s) << std::endl;"},
+    [FORTRAN] = {{"f90", "f95", "f03", "f08"}, "PRINT *, \"", "\"", ": \", %s"}
+  };
+  buffer * b = active_buffer(e);
+  if (read_only_buffer(b)) return set_status(e, "read only"), 0;
+  const char * name = file_name(b->path);
+  const char * dot = strrchr(name, '.');
+  const char * ext = dot ? dot + 1 : "";
+  size_t lang = 0;
+  for (; lang < sizeof(forms) / sizeof(*forms); lang++) {
+    const char * const * alias = forms[lang].extensions;
+    while (*alias && strcasecmp(ext, *alias)) alias++;
+    if (*alias) break;
+  }
+  if (b->kind != BUFFER_FILE || b->chat || lang == sizeof(forms) / sizeof(*forms))
+    return set_status(e, "no print template for %s", name), 0;
+  if (!strcmp(ext, "C") || !strcmp(ext, "H")) lang = CPP;
+
+  bool variable = key == 'v', location = key == 'e';
+  const char * format = "%d";
+  if (variable) {
+    if (!e->input_prompt) return start_input(e, INPUT_VARIABLE);
+    if (strpbrk(e->input_text, "\r\n")) return set_footer(e, "enter a single line"), 0;
+    if (e->input_prompt == INPUT_VARIABLE) {
+      if (!e->input_len) return set_footer(e, "enter a variable"), 0;
+      memcpy(e->print_variable, e->input_text, e->input_len + 1);
+      if (lang == C) return start_input(e, INPUT_C_FORMAT);
+    } else if (e->input_len) format = e->input_text;
+    e->input_prompt = INPUT_NONE;
+  }
+
+  pane * p = active_pane(e);
+  output text = {0};
+  size_t pos = p->cursor, start = line_start(b, pos), end = line_end(b, pos);
+  // Use the line's existing indentation. On an empty line, inherit the surrounding block.
+  if (pos == start)
+    while (pos < end && isblank((unsigned char)buffer_at(b, pos))) pos++;
+  if (start == end && start) {
+    size_t prev = prev_line(b, start), last = start - 1;
+    for (size_t i = prev; i < last && isblank((unsigned char)buffer_at(b, i)); i++)
+      out_add(&text, &(char){buffer_at(b, i)}, 1);
+    while (last > prev && isblank((unsigned char)buffer_at(b, last - 1))) last--;
+    if (last > prev && buffer_at(b, last - 1) == (lang == PYTHON ? ':' : '{'))
+      for (size_t i = 0; i < indent_width(e, b); i++) out_s(&text, " ");
+  }
+  out_s(&text, variable && lang == C ? "fprintf(stderr, \"" : forms[lang].open);
+  const char * label = location ? name : variable ? e->print_variable : "";
+  for (; *label; label++) {
+    if (*label == '"') out_s(&text, lang == FORTRAN ? "\"" : "\\");
+    if (*label == '\\' && lang != FORTRAN) out_s(&text, "\\");
+    if (*label == '%' && variable && lang == C) out_s(&text, "%");
+    out_add(&text, label, 1);
+  }
+  if (location) {
+    size_t line, col;
+    pos_line_col(b, pos, &line, &col);
+    out_f(&text, " Line %zu: ", line);
+  }
+  size_t point = text.len;
+  if (!variable) out_s(&text, forms[lang].message_end);
+  else if (lang == C) out_f(&text, forms[lang].value_end, format, e->print_variable);
+  else out_f(&text, forms[lang].value_end, e->print_variable);
+  if (edit_insert(e, pos, text.data, text.len, ++b->history_group, true) == 0) {
+    p->cursor = pos + (variable ? text.len : point);
+    p->preferred_col = SIZE_MAX;
+    clear_mark(e);
+    set_status(e, "inserted print");
+  }
+  free(text.data);
   return 0;
 }
 
 static bool parse_goto_line(edit_state * e, size_t * line) {
-  if (e->goto_len == 0) return false;
-  for (size_t i = 0; i < e->goto_len; i++)
-    if (! isdigit((unsigned char) e->goto_line[i])) return false;
+  if (e->input_len == 0) return false;
+  for (size_t i = 0; i < e->input_len; i++)
+    if (! isdigit((unsigned char) e->input_text[i])) return false;
   char * end = NULL;
   errno = 0;
-  unsigned long long n = strtoull(e->goto_line, &end, 10);
-  if (end == e->goto_line || *end != '\0' || n == 0) return false;
+  unsigned long long n = strtoull(e->input_text, &end, 10);
+  if (end == e->input_text || *end != '\0' || n == 0) return false;
   *line = errno == ERANGE ? SIZE_MAX : (size_t) n;
   return true;
 }
@@ -7269,13 +7360,13 @@ static size_t goto_line_pos(buffer * b, size_t line) {
 static int goto_submit(edit_state * e) {
   size_t line;
   if (! parse_goto_line(e, &line)) {
-    e->goto_prompt = false;
+    e->input_prompt = INPUT_NONE;
     return set_status(e, "bad line"), 0;
   }
   pane * p = active_pane(e);
   p->cursor = goto_line_pos(active_buffer(e), line);
   p->preferred_col = SIZE_MAX;
-  e->goto_prompt = false;
+  e->input_prompt = INPUT_NONE;
   e->comment_prompt = false;
   set_status(e, "goto line %zu", line);
   return 0;
@@ -7337,7 +7428,7 @@ static int cmd_cancel(edit_state * e, int key) {
   if (find) find_close_created_pane(e);
   e->command_prompt = false;
   e->run_prompt = false;
-  e->goto_prompt = false;
+  e->input_prompt = INPUT_NONE;
   e->comment_prompt = false;
   e->quit_confirm = false;
   clear_mark(e);
@@ -7529,7 +7620,8 @@ static const char HELP_TEXT[] =
   "  C-c x                             run shell command\n"
   "  C-c C-r                           toggle read only\n"
   "  C-c C-w                           cycle overflow / character / word wrap\n"
-  "  C-c e                             start suggested changes\n"
+  "  C-c i / C-c e / C-c v             insert message / location / variable print\n"
+  "  C-c C-e                           start suggested changes\n"
   "  C-c c, C-c d                      create/edit and delete comment\n"
   "  C-c ]                             show or hide comments\n"
   "  C-c a, C-c r                      accept or reject all changes\n"
@@ -7585,7 +7677,7 @@ static int cmd_help(edit_state * e, int key) {
   e->find_prompt = false;
   e->command_prompt = false;
   e->run_prompt = false;
-  e->goto_prompt = false;
+  e->input_prompt = INPUT_NONE;
   e->search_prompt = false;
   replace_clear(e);
   e->footer[0] = '\0';
@@ -8073,7 +8165,10 @@ static binding bindings[] = {
   {{KEY_CTRL('c'),'n'}, 2, chat_command, "chat-next"},
   {{KEY_CTRL('c'),'k'}, 2, cmd_kill_chat, "chat-kill"},
 #endif
-  {{KEY_CTRL('c'), 'e'}, 2, cmd_suggested, "suggested"},
+  {{KEY_CTRL('c'), 'i'}, 2, cmd_print, "simple-print"},
+  {{KEY_CTRL('c'), 'e'}, 2, cmd_print, "print-location"},
+  {{KEY_CTRL('c'), 'v'}, 2, cmd_print, "print-variable"},
+  {{KEY_CTRL('c'), KEY_CTRL('e')}, 2, cmd_suggested, "suggested"},
   {{KEY_CTRL('c'), 'c'}, 2, cmd_comment, "comment"},
   {{KEY_CTRL('c'), 'd'}, 2, cmd_delete_comment, "delete-comment"},
   {{KEY_CTRL('c'), ']'}, 2, cmd_comments, "comments"},
@@ -8232,13 +8327,15 @@ static int run_dispatch(edit_state * e, int key) {
   return 0;
 }
 
-static int goto_dispatch(edit_state * e, int key) {
-  if (key == KEY_CTRL('g')) return cmd_cancel(e, key);
-  if (key == KEY_ENTER) return clear_prompt_mark(e), goto_submit(e);
-  prompt_slot s = {"goto line: ", e->goto_line, &e->goto_len,
-                   &e->goto_pos, sizeof(e->goto_line)};
+static int input_dispatch(edit_state * e, int key) {
+  if (key == KEY_ENTER) {
+    clear_prompt_mark(e);
+    return e->input_prompt == INPUT_LINE ? goto_submit(e) : cmd_print(e, 'v');
+  }
+  prompt_slot s;
+  active_prompt_slot(e, &s);
   prompt_edit(e, &s, key);
-  set_status(e, "goto line: %s", e->goto_line);
+  set_status(e, "%s%s", s.label, s.text);
   return 0;
 }
 
@@ -8376,7 +8473,7 @@ static int dispatch_key(edit_state * e, int key) {
       key != KEY_CTRL('x') && e->prefix != KEY_CTRL('x'))
     return action_other(e), find_dispatch(e, key);
   if (e->run_prompt) return action_other(e), run_dispatch(e, key);
-  if (e->goto_prompt) return action_other(e), goto_dispatch(e, key);
+  if (e->input_prompt) return action_other(e), input_dispatch(e, key);
   if (e->comment_prompt) return action_other(e), comment_dispatch(e, key);
   if (e->replace_phase) return action_other(e), replace_dispatch(e, key);
   if (e->search_prompt) return action_other(e), search_dispatch(e, key);
@@ -8646,7 +8743,7 @@ static int tui(const char * path) {
       output ignored = read_paste(&e);
       free(ignored.data);
     } else if (key == KEY_PASTE_START && (e.switch_default >= 0 || e.find_prompt || e.search_prompt ||
-               e.replace_phase || e.command_prompt || e.run_prompt || e.goto_prompt ||
+               e.replace_phase || e.command_prompt || e.run_prompt || e.input_prompt ||
                e.comment_prompt || (active_buffer(&e)->kind == BUFFER_REVIEW &&
                review_comment_at(active_buffer(&e), active_pane(&e)->cursor, &(size_t){0}) >= 0))) {
       dispatch(&e, key);
