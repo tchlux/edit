@@ -77,6 +77,7 @@ void match(const char * regex, const char * string, int * start, int * end);
 #define KEY_SPELL_MENU 1007
 #define KEY_SPELL_PICK 1008
 #define KEY_SHIFT_ENTER 1009
+#define KEY_BACKTAB 1010
 #define GAP_SIZE 4096
 #define STATUS_SIZE 160
 #define COMMAND_SIZE 1024
@@ -97,6 +98,8 @@ void match(const char * regex, const char * string, int * start, int * end);
 #define STATUS_TIMEOUT_MS 3000
 #define META_REPEAT_MS 1000
 #define ARROW_BATCH_MAX 128
+#define WHEEL_FRAME_MS 16
+#define WHEEL_IDLE_MS 120
 #define HELP_HINT "C-h help"
 #define DEFAULT_STATUS "C-s/C-r search, C-g cancel, Esc r debug"
 #define PANE_DIVIDER "│"
@@ -279,9 +282,10 @@ typedef struct {
 
 typedef struct {
   int key;
-  unsigned char raw[32];
+  unsigned char raw[33]; // Escape plus the longest sequence read_key_event can consume.
   int n_raw;
   int mouse_button;
+  bool wheel;
   int mouse_row;
   int mouse_col;
   unsigned spell_request;
@@ -431,7 +435,6 @@ struct edit_state {
   struct termios raw_termios;
   grammar grammar;
   bool has_grammar;
-  bool batch_arrows;
   spell_state spell;
 };
 
@@ -472,7 +475,6 @@ static void init_state(edit_state * e) {
   e->switch_default = -1;
   e->find_origin_pane = -1;
   e->find_pane = -1;
-  e->batch_arrows = getenv("EDIT_BATCH_ARROWS") != NULL;
   e->spell.input = e->spell.output = e->spell.pending = -1;
   e->spell.preview_pane = -1;
 }
@@ -1430,6 +1432,7 @@ static void out_hex(output * o, const unsigned char * s, size_t n) {
 static void key_text(int key, char * out, size_t n) {
   if (key == KEY_ESC) snprintf(out, n, "ESC");
   else if (key == KEY_ENTER) snprintf(out, n, "ENTER");
+  else if (key == KEY_BACKTAB) snprintf(out, n, "Shift-Tab");
   else if (key == KEY_BACKSPACE) snprintf(out, n, "BACKSPACE");
   else if (key == KEY_UP) snprintf(out, n, "UP");
   else if (key == KEY_DOWN) snprintf(out, n, "DOWN");
@@ -2897,6 +2900,7 @@ static key_event read_key_event(edit_state * e, int timeout_ms) {
     else if (ev.n_raw == 2 && ev.raw[0] == 0xc2 && ev.raw[1] == 0xaf) ev.key = KEY_META('<');
     else if (ev.n_raw == 2 && ev.raw[0] == 0xcb && ev.raw[1] == 0x98) ev.key = KEY_META('>');
     else if (ev.n_raw == 3 && ev.raw[0] == 0xef && ev.raw[1] == 0xac && ev.raw[2] == 0x81) ev.key = KEY_META('%');
+    else if (ev.n_raw == 3 && !memcmp(ev.raw, "\xe2\x80\xa6", 3)) ev.key = KEY_META(';');
     if (ev.key >= KEY_META(0)) {
       snprintf(ev.kind, sizeof(ev.kind), "mac-option");
       ev.end_ms = now_ms();
@@ -2955,6 +2959,7 @@ static key_event read_key_event(edit_state * e, int timeout_ms) {
         sscanf(seq, "[<%d;%d;%d", &button, &x, &y) == 3) {
       snprintf(ev.kind, sizeof(ev.kind), "sgr-mouse");
       ev.key = mouse_wheel_key(button);
+      ev.wheel = ev.key >= 0;
       if (ev.key < 0 && ((final == 'M' && (button == 0 || button == 2 || button == 32)) ||
           (final == 'm' && button == 0))) {
         ev.key = KEY_MOUSE;
@@ -2966,13 +2971,15 @@ static key_event read_key_event(edit_state * e, int timeout_ms) {
       button = (unsigned char) seq[2] - 32;
       snprintf(ev.kind, sizeof(ev.kind), "x10-mouse");
       ev.key = mouse_wheel_key(button);
+      ev.wheel = ev.key >= 0;
       if (ev.key < 0 && (button == 0 || button == 2 || button == 3 || button == 32)) {
         ev.key = KEY_MOUSE;
         ev.mouse_button = button;
         ev.mouse_col = (unsigned char) seq[3] - 33;
         ev.mouse_row = (unsigned char) seq[4] - 33;
       }
-    } else if (seq[0] == '[' && n == 5 && memcmp(seq, "[200~", 5) == 0) ev.key = KEY_PASTE_START;
+    } else if (n == 2 && !memcmp(seq, "[Z", 2)) ev.key = KEY_BACKTAB;
+    else if (seq[0] == '[' && n == 5 && memcmp(seq, "[200~", 5) == 0) ev.key = KEY_PASTE_START;
     else if (seq[0] == '[' && n == 5 && memcmp(seq, "[201~", 5) == 0) ev.key = KEY_PASTE_END;
     else if ((n == 6 && !memcmp(seq, "[13;2u", 6)) ||
              (n == 9 && !memcmp(seq, "[27;2;13~", 9))) ev.key = KEY_SHIFT_ENTER;
@@ -3520,6 +3527,15 @@ static track_atom * deleted_at(buffer * b, size_t pos) {
   return NULL;
 }
 
+static void grammar_state(grammar * g, syntax_point state) {
+  g->triple_quote = state.quote;
+  g->markdown_fence = state.fence;
+  g->block_comment = state.block;
+  g->string_interpolation = state.interpolation;
+  g->swift_hashes = state.swift_hashes;
+  g->python_depth = state.python_depth;
+}
+
 // Cache lexical state at line boundaries, extending only as far as the viewport needs.
 static syntax_point syntax_before(buffer * b, size_t end) {
   size_t lo = 0, hi = b->n_syntax;
@@ -3531,19 +3547,14 @@ static syntax_point syntax_before(buffer * b, size_t end) {
   syntax_point state = lo ? b->syntax[lo - 1] : (syntax_point){.pos = b->run_header_end};
   if (state.pos >= end) return state;
   grammar lexical = {0};
-  lexical.triple_quote = state.quote;
-  lexical.markdown_fence = state.fence;
-  lexical.block_comment = state.block;
-  lexical.string_interpolation = state.interpolation;
-  lexical.swift_hashes = state.swift_hashes;
-  lexical.python_depth = state.python_depth;
+  grammar_state(&lexical, state);
   output line = {0};
   while (state.pos < end) {
     size_t stop = next_line(b, state.pos);
     if (stop > end) stop = end;
     line.len = 0;
     for (size_t i = state.pos; i < stop; i++) out_add(&line, &(char){buffer_at(b, i)}, 1);
-    grammar_advance(&lexical, b->path, line.data, line.len, NULL);
+    grammar_advance(&lexical, b->path, line.data, line.len, NULL, NULL);
     state.quote = lexical.triple_quote;
     state.fence = lexical.markdown_fence;
     state.block = lexical.block_comment;
@@ -3943,15 +3954,7 @@ static size_t render_buffer_line(edit_state * e, output * o, buffer * b, pane * 
       run_color = !strcmp(line, "exit 0") ? "38;2;145;225;160" : "38;2;235;145;145";
   }
   if (!run_color && !b->chat && !b->render_highlighted && e->has_grammar && b->kind != BUFFER_FIND && b->kind != BUFFER_REVIEW && b->kind != BUFFER_LIST) {
-    if (e->grammar.is_default) {
-      syntax_point state = syntax_before(b, start);
-      e->grammar.triple_quote = state.quote;
-      e->grammar.markdown_fence = state.fence;
-      e->grammar.block_comment = state.block;
-      e->grammar.string_interpolation = state.interpolation;
-      e->grammar.swift_hashes = state.swift_hashes;
-      e->grammar.python_depth = state.python_depth;
-    }
+    if (e->grammar.is_default) grammar_state(&e->grammar, syntax_before(b, start));
     b->render_spans = malloc((n ? n : 1) * sizeof(*b->render_spans));
     if (b->render_spans) {
       int count = grammar_highlight(&e->grammar, b->path, line, n, b->render_spans, n < INT_MAX ? (int)n : INT_MAX);
@@ -5728,6 +5731,217 @@ static int cmd_yank_pop(edit_state * e, int key) {
 
 static int buffer_list_key(edit_state *e, int key);
 
+enum code_mode { TEXT, PYTHON, JS, CSS, C, CPP, BRACES, SHELL, FORTRAN };
+
+static enum code_mode code_mode(buffer * b) {
+  static const char * const extensions[][14] = {
+    [PYTHON] = {"py", "pyw"}, [JS] = {"js", "jsx", "mjs", "cjs", "ts", "tsx"},
+    [CSS] = {"css"}, [C] = {"c", "h"}, [CPP] = {"cpp", "cc", "cxx", "hpp", "hh", "hxx"},
+    [BRACES] = {"m", "mm", "swift", "java", "go", "rs"}, [SHELL] = {"sh", "bash", "zsh"},
+    [FORTRAN] = {"f90", "f95", "f03", "f08"}
+  };
+  if (b->kind != BUFFER_FILE || !b->path || b->chat) return TEXT;
+  const char * ext = strrchr(file_name(b->path), '.');
+  if (!ext) return TEXT;
+  if (!strcmp(ext, ".C") || !strcmp(ext, ".H")) return CPP;
+  for (int mode = PYTHON; mode <= FORTRAN; mode++)
+    for (const char * const * alias = extensions[mode]; *alias; alias++)
+      if (!strcasecmp(ext + 1, *alias)) return mode;
+  return TEXT;
+}
+
+static size_t indent_width(edit_state * e, enum code_mode mode) {
+  return mode == PYTHON ? 4 : mode == JS || mode == CSS ? 2 : (size_t)e->tab_width;
+}
+
+static size_t skip_blanks(buffer * b, size_t pos, size_t end) {
+  while (pos < end && isblank((unsigned char)buffer_at(b, pos))) pos++;
+  return pos;
+}
+
+// Match a whole keyword from a space-delimited list.
+static bool indent_keyword(buffer * b, size_t pos, size_t end, enum code_mode mode, const char * words) {
+  char token[16] = " ";
+  size_t n = 1;
+  while (pos < end) {
+    unsigned char c = buffer_at(b, pos++);
+    if (!isalnum(c) && c != '_') break;
+    if (n + 2 == sizeof(token)) return false;
+    token[n++] = mode == FORTRAN ? (char)tolower(c) : (char)c;
+  }
+  token[n++] = ' ';
+  token[n] = 0;
+  return n > 2 && strstr(words, token);
+}
+
+static size_t natural_indent(edit_state * e, buffer * b, enum code_mode mode,
+                             size_t before, size_t after) {
+  size_t len = buffer_len(b), step = indent_width(e, mode), col = 0;
+  char next = after < len ? buffer_at(b, after) : ' ';
+  bool closer = next && strchr(")]}", next);
+  bool dedent = (mode == PYTHON && indent_keyword(b, after, len, mode, " else elif except finally ")) ||
+    (mode == SHELL && indent_keyword(b, after, len, mode, " else elif fi done ")) ||
+    (mode == FORTRAN && indent_keyword(b, after, len, mode, " end endif enddo else "));
+  size_t depth = closer;
+  bool suite = false, tail = true;
+  grammar lexical = {0};
+  // Walk the preceding logical statement backwards. The highlighting lexer hides
+  // comments and strings, so punctuation in either cannot introduce a block.
+  while (before) {
+    size_t start = line_start(b, before), n = before - start;
+    size_t first = skip_blanks(b, start, before);
+    char * code = malloc(n + 1);
+    if (!code) break;
+    for (size_t i = 0; i < n; i++) code[i] = buffer_at(b, start + i);
+    code[n] = 0;
+    grammar_state(&lexical, syntax_before(b, start));
+    grammar_advance(&lexical, b->path, code, n, NULL, code);
+    while (n && isspace((unsigned char)code[n - 1])) n--;
+    if (n) {
+      col = visual_col(e, b, start, first);
+      if (tail) {
+        char c = code[n - 1];
+        if (mode == PYTHON) suite = c == ':' || c == '\\';
+        if (mode == SHELL || mode == FORTRAN) {
+          size_t word = n - 1;
+          while (word && isalpha((unsigned char)code[word - 1])) word--;
+          suite = indent_keyword(b, start + word, start + n, mode, mode == SHELL ? " then do " : " then ") ||
+            indent_keyword(b, first, before, mode, mode == SHELL ? " else " : " do else subroutine function program ");
+        }
+        tail = false;
+      }
+      for (size_t i = n; i-- > 0;) {
+        if (code[i] && strchr(")]}", code[i])) depth++;
+        if (!code[i] || !strchr("([{", code[i])) continue;
+        if (depth) {
+          if (--depth == 0 && closer) { free(code); return col; }
+        } else {
+          size_t arg = i + 1;
+          while (arg < n && isblank((unsigned char)code[arg])) arg++;
+          size_t indent = code[i] == '{' || arg == n ? col + step : visual_col(e, b, start, start + arg);
+          free(code);
+          return indent;
+        }
+      }
+      if (!depth) {
+        if (mode == PYTHON)
+          dedent |= indent_keyword(b, first, before, mode, " return raise break continue pass ");
+        free(code);
+        break;
+      }
+    }
+    free(code);
+    if (!start) break;
+    before = start - 1;
+  }
+  if (suite) col += step;
+  return !dedent ? col : col > step ? col - step : 0;
+}
+
+// Adjust leading whitespace, preserving point in the code and grouping a split with its indent.
+static int cmd_indent(edit_state * e, int key) {
+  pane * p = active_pane(e);
+  buffer * b = active_buffer(e);
+  if (read_only_buffer(b)) return set_status(e, "read only"), 0;
+  enum code_mode mode = code_mode(b);
+  size_t pos = p->cursor, start = line_start(b, pos), from = start, end = line_end(b, pos);
+  size_t step = indent_width(e, mode), after, target;
+  bool split = key == KEY_ENTER;
+  if (!mode) {
+    if (key == KEY_BACKTAB) return 0;
+    from = after = pos;
+    target = split ? 0 : step;
+  } else {
+    after = skip_blanks(b, split ? pos : start, end);
+    if (split) {
+      from = pos;
+      while (from > start && isblank((unsigned char)buffer_at(b, from - 1))) from--;
+    }
+    if (key == KEY_BACKTAB) {
+      size_t col = visual_col(e, b, start, after);
+      target = col > step ? col - step : 0;
+    } else target = natural_indent(e, b, mode, split ? from : start ? start - 1 : 0, after);
+    // Keep the shared prefix, including literal tabs that already fit.
+    if (!split) {
+      size_t col = 0;
+      while (from < after) {
+        size_t next = col + char_width(e, b, from, col);
+        if (next > target) break;
+        col = next;
+        from++;
+      }
+      target -= col;
+    }
+  }
+  size_t n = target + split;
+  char * padding = malloc(n + 1);
+  if (!padding) return 0;
+  memset(padding, ' ', n);
+  if (split) padding[0] = '\n';
+  unsigned group = ++b->history_group;
+  if (!edit_delete(e, from, after, group, true) && !edit_insert(e, from, padding, n, group, true)) {
+    p->cursor = from + n + (pos > after ? pos - after : 0);
+    p->preferred_col = SIZE_MAX;
+    clear_mark(e);
+  }
+  free(padding);
+  return 0;
+}
+
+static int cmd_comment_region(edit_state * e, int key) {
+  buffer * b = active_buffer(e);
+  pane * p = active_pane(e);
+  size_t a, z;
+  if (read_only_buffer(b)) return set_status(e, "read only"), 0;
+  if (!region_range(p, &a, &z)) return set_status(e, "select lines to comment"), 0;
+  enum code_mode mode = code_mode(b);
+  if (!mode) return set_status(e, "no comment syntax for this buffer"), 0;
+  const char * marker = mode == PYTHON || mode == SHELL ? "# " : mode == FORTRAN ? "! " :
+    mode == CSS ? "/* " : "// ";
+  size_t n = strlen(marker), first = line_start(b, a), last = line_start(b, z - 1);
+  size_t end = next_line(b, last), tail = buffer_len(b) - end;
+  bool forward = p->cursor == z, uncomment = true;
+  unsigned group = ++b->history_group;
+  // Count the untouched suffix so the selected end follows changes on each line.
+  for (int pass = 0; pass < 2; pass++) {
+    for (size_t line = first; line < buffer_len(b) - tail; line = next_line(b, line)) {
+      size_t stop = line_end(b, line), pos = skip_blanks(b, line, stop);
+      while (stop > pos && isblank((unsigned char)buffer_at(b, stop - 1))) stop--;
+      if (pos < stop) {
+        bool marked = stop - pos >= n - 1 && buffer_at(b, pos) == marker[0] &&
+          (n == 2 || buffer_at(b, pos + 1) == marker[1]);
+        if (mode == CSS) marked &= stop - pos >= 4 &&
+          buffer_at(b, stop - 2) == '*' && buffer_at(b, stop - 1) == '/';
+        if (!pass) {
+          uncomment &= marked;
+          if (mode == CSS) for (size_t i = pos; i + 1 < stop - (marked ? 2 : 0); i++)
+            if (buffer_at(b, i) == '*' && buffer_at(b, i + 1) == '/')
+              return set_status(e, "selection contains a CSS comment delimiter"), 0;
+        } else if (uncomment) {
+          if (mode == CSS) {
+            size_t close = stop - 2;
+            if (close > pos + 2 && buffer_at(b, close - 1) == ' ') close--;
+            if (edit_delete(e, close, stop, group, true)) return -1;
+            stop = close;
+          }
+          size_t cut = pos + n - 1;
+          if (cut < stop && buffer_at(b, cut) == ' ') cut++;
+          if (edit_delete(e, pos, cut, group, true)) return -1;
+        } else if (!(mode == CSS && marked)) {
+          if (mode == CSS && edit_insert(e, stop, " */", 3, group, true)) return -1;
+          if (edit_insert(e, pos, marker, n, group, true)) return -1;
+        }
+      }
+    }
+  }
+  end = buffer_len(b) - tail;
+  p->mark = forward ? first : end;
+  p->cursor = forward ? end : first;
+  p->preferred_col = SIZE_MAX;
+  (void)key;
+  return 0;
+}
+
 static int cmd_insert(edit_state * e, int key) {
   if (active_buffer(e)->kind == BUFFER_LIST) return buffer_list_key(e, key);
   if (active_buffer(e)->kind == BUFFER_FIND) {
@@ -5769,7 +5983,8 @@ static int cmd_insert(edit_state * e, int key) {
     return switch_to_path(e, path);
   }
   if (read_only_buffer(active_buffer(e))) return set_status(e, "read only"), 0;
-  char c = (key == KEY_ENTER) ? '\n' : (char) key;
+  if (key == KEY_ENTER) return cmd_indent(e, key);
+  char c = (char)key;
   pane * p = active_pane(e);
   buffer * b = active_buffer(e);
   if (edit_insert(e, p->cursor, &c, 1, ++b->history_group, true) == 0) {
@@ -6034,58 +6249,38 @@ static bool arrow_key(int key) {
   return key == KEY_UP || key == KEY_DOWN || key == KEY_LEFT || key == KEY_RIGHT;
 }
 
-static bool arrow_batch_context(edit_state * e, int key) {
-  return e->batch_arrows && arrow_key(key) && e->prefix == 0 && ! e->find_prompt && e->switch_default < 0 &&
-    ! e->command_prompt && ! e->run_prompt && ! e->input_prompt && ! e->search_prompt && ! e->replace_phase &&
-    ! e->debug_recording && ! e->debug_note_prompt;
+static long long monotonic_ms(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
 static void input_unread_event(edit_state * e, key_event * ev) {
   for (int i = ev->n_raw - 1; i >= 0; i--) input_unread(e, (char) ev->raw[i]);
 }
 
-static void batch_queued_arrows(edit_state * e, int key) {
-  if (! arrow_batch_context(e, key)) return;
-  for (int i = 1; i < ARROW_BATCH_MAX && input_wait(e, 0, false); i++) {
-    key_event ev = read_key_event(e, 0);
-    if (ev.key != key) {
-      input_unread_event(e, &ev);
-      return;
-    }
+// Collect wheel reports within one frame of work. Keep keyboard repeats lossless.
+static bool dispatch_arrows(edit_state * e, key_event ev, long long deadline) {
+  int key = ev.key;
+  for (int i = 0;; i++) {
+    pane * p = active_pane(e);
+    size_t pos = p->cursor, top = p->top;
     dispatch(e, key);
+    if (ev.wheel && pos == p->cursor && top == p->top) return true;
+    if (i + 1 >= ARROW_BATCH_MAX || monotonic_ms() >= deadline || !input_wait(e, 0, false)) break;
+    key_event next = read_key_event(e, 0);
+    if (next.key != key || next.wheel != ev.wheel) {
+      input_unread_event(e, &next);
+      break;
+    }
   }
+  return false;
 }
 
 static bool path_suffix(const char * path, const char * suffix) {
   size_t n = strlen(path);
   size_t m = strlen(suffix);
   return n >= m && strcmp(path + n - m, suffix) == 0;
-}
-
-static size_t indent_width(edit_state * e, buffer * b) {
-  const char * path = b->path ? b->path : "";
-  if (path_suffix(path, ".js") || path_suffix(path, ".jsx") ||
-      path_suffix(path, ".mjs") || path_suffix(path, ".cjs") ||
-      path_suffix(path, ".css")) return 2;
-  return (size_t) e->tab_width;
-}
-
-static int cmd_tab(edit_state * e, int key) {
-  if (read_only_buffer(active_buffer(e))) return set_status(e, "read only"), 0;
-  pane * p = active_pane(e);
-  buffer * b = active_buffer(e);
-  size_t n = indent_width(e, b);
-  char * spaces = malloc(n);
-  if (spaces == NULL) return 0;
-  memset(spaces, ' ', n);
-  if (edit_insert(e, p->cursor, spaces, n, ++b->history_group, true) == 0) {
-    p->cursor += n;
-    clear_mark(e);
-  }
-  free(spaces);
-  p->preferred_col = SIZE_MAX;
-  (void) key;
-  return 0;
 }
 
 static int cmd_quote(edit_state * e, int key) {
@@ -6204,9 +6399,8 @@ static fill_line fill_line_at(buffer * b, size_t start) {
   if (syntax.quote) return stop;
 
   const char * path = b->path ? b->path : "";
-  bool hash = path_suffix(path, ".py") || path_suffix(path, ".pyw") ||
-    path_suffix(path, ".sh") || path_suffix(path, ".bash") || path_suffix(path, ".zsh");
-  bool bang = path_suffix(path, ".f90") || path_suffix(path, ".F90");
+  enum code_mode mode = code_mode(b);
+  bool hash = mode == PYTHON || mode == SHELL, bang = mode == FORTRAN;
   bool slash = !hash && !bang && !path_suffix(path, ".md") &&
     !path_suffix(path, ".markdown") && !path_suffix(path, ".txt");
   char c = buffer_at(b, text), next = text + 1 < end ? buffer_at(b, text + 1) : '\0';
@@ -7351,31 +7545,18 @@ static int cmd_align_regexp(edit_state * e, int key) {
 }
 
 static int cmd_print(edit_state * e, int key) {
-  enum { PYTHON, JS, C, CPP, FORTRAN };
-  static const struct {
-    const char * extensions[7], * open, * message_end, * value_end;
-  } forms[] = {
-    [PYTHON] = {{"py"}, "print(\"", "\", flush=True)", ": \", %s, flush=True)"},
-    [JS] = {{"js", "jsx", "mjs", "cjs"}, "console.log(\"", "\");", ":\", %s);"},
-    [C] = {{"c", "h"}, "fputs(\"", "\\n\", stderr);", ": %s\\n\", (%s));"},
-    [CPP] = {{"cpp", "cc", "cxx", "hpp", "hh", "hxx"}, "std::cerr << \"",
-             "\" << std::endl;", ": \" << (%s) << std::endl;"},
-    [FORTRAN] = {{"f90", "f95", "f03", "f08"}, "PRINT *, \"", "\"", ": \", %s"}
+  static const struct { const char * open, * message_end, * value_end; } forms[] = {
+    [PYTHON] = {"print(\"", "\", flush=True)", ": \", %s, flush=True)"},
+    [JS] = {"console.log(\"", "\");", ":\", %s);"},
+    [C] = {"fputs(\"", "\\n\", stderr);", ": %s\\n\", (%s));"},
+    [CPP] = {"std::cerr << \"", "\" << std::endl;", ": \" << (%s) << std::endl;"},
+    [FORTRAN] = {"PRINT *, \"", "\"", ": \", %s"}
   };
   buffer * b = active_buffer(e);
   if (read_only_buffer(b)) return set_status(e, "read only"), 0;
   const char * name = file_name(b->path);
-  const char * dot = strrchr(name, '.');
-  const char * ext = dot ? dot + 1 : "";
-  size_t lang = 0;
-  for (; lang < sizeof(forms) / sizeof(*forms); lang++) {
-    const char * const * alias = forms[lang].extensions;
-    while (*alias && strcasecmp(ext, *alias)) alias++;
-    if (*alias) break;
-  }
-  if (b->kind != BUFFER_FILE || b->chat || lang == sizeof(forms) / sizeof(*forms))
-    return set_status(e, "no print template for %s", name), 0;
-  if (!strcmp(ext, "C") || !strcmp(ext, "H")) lang = CPP;
+  enum code_mode lang = code_mode(b);
+  if (!forms[lang].open) return set_status(e, "no print template for %s", name), 0;
 
   bool variable = key == 'v', location = key == 'e';
   const char * format = "%d";
@@ -7397,12 +7578,8 @@ static int cmd_print(edit_state * e, int key) {
   if (pos == start)
     while (pos < end && isblank((unsigned char)buffer_at(b, pos))) pos++;
   if (start == end && start) {
-    size_t prev = prev_line(b, start), last = start - 1;
-    for (size_t i = prev; i < last && isblank((unsigned char)buffer_at(b, i)); i++)
-      out_add(&text, &(char){buffer_at(b, i)}, 1);
-    while (last > prev && isblank((unsigned char)buffer_at(b, last - 1))) last--;
-    if (last > prev && buffer_at(b, last - 1) == (lang == PYTHON ? ':' : '{'))
-      for (size_t i = 0; i < indent_width(e, b); i++) out_s(&text, " ");
+    size_t col = natural_indent(e, b, lang, start - 1, start);
+    for (size_t i = 0; i < col; i++) out_s(&text, " ");
   }
   out_s(&text, variable && lang == C ? "fprintf(stderr, \"" : forms[lang].open);
   const char * label = location ? name : variable ? e->print_variable : "";
@@ -7690,7 +7867,8 @@ static const char HELP_TEXT[] =
   "  Esc q                             fill paragraph\n"
   "\n"
   "Editing\n"
-  "  Text                              insert text\n"
+  "  Enter/Tab indent code. Shift-Tab dedents.\n"
+  "  Esc ; comments or uncomments selected lines.\n"
   "  Backspace, Esc Delete             delete previous character or word\n"
   "  C-d, Esc d                        delete next character or word\n"
   "  C-k                               cut to end of line\n"
@@ -7923,11 +8101,7 @@ static int spell_target(edit_state * e) {
   for (size_t i = 0; i < len; i++) line[i] = buffer_at(b, start + i);
   line[len] = 0;
   grammar g = e->grammar;
-  syntax_point state = syntax_before(b, start);
-  g.triple_quote = state.quote; g.markdown_fence = state.fence;
-  g.block_comment = state.block; g.string_interpolation = state.interpolation;
-  g.swift_hashes = state.swift_hashes;
-  g.python_depth = state.python_depth;
+  grammar_state(&g, syntax_before(b, start));
   int count = grammar_highlight(&g, b->path, line, len, spans, len < INT_MAX ? (int)len : INT_MAX);
   bool found = false;
   for (size_t offset = 0; offset < len;) {
@@ -8219,6 +8393,7 @@ static binding bindings[] = {
   {{KEY_META('n'), 0}, 1, cmd_down_10, "down-10"},
   {{KEY_META('p'), 0}, 1, cmd_up_10, "up-10"},
   {{KEY_META('q'), 0}, 1, cmd_fill_paragraph, "fill-paragraph"},
+  {{KEY_META(';'), 0}, 1, cmd_comment_region, "comment-region"},
   {{KEY_META('v'), 0}, 1, cmd_page_up, "page-up"},
   {{KEY_META('%'), 0}, 1, cmd_replace, "replace"},
   {{KEY_META('g'), 'g'}, 2, cmd_goto_line, "goto-line"},
@@ -8237,7 +8412,8 @@ static binding bindings[] = {
   {{KEY_CTRL('y'), 0}, 1, cmd_yank, "yank"},
   {{KEY_BACKSPACE, 0}, 1, cmd_backspace, "backspace"},
   {{KEY_CTRL('h'), 0}, 1, cmd_help, "help"},
-  {{KEY_CTRL('i'), 0}, 1, cmd_tab, "tab"},
+  {{KEY_CTRL('i'), 0}, 1, cmd_indent, "tab"},
+  {{KEY_BACKTAB, 0}, 1, cmd_indent, "dedent"},
   {{KEY_ENTER, 0}, 1, cmd_insert, "newline"},
   {{KEY_CTRL('g'), 0}, 1, cmd_cancel, "cancel"},
   {{KEY_CTRL('q'), 0}, 1, cmd_quote, "quote"},
@@ -8710,6 +8886,9 @@ static int tui(const char * path) {
   terminal_write(start, strlen(start));
 
   e.spell.live = true;
+  int last_wheel = 0;
+  bool stalled = false;
+  long long wheel_started = 0;
   while (! e.quit && !session_closing) {
     window_changed = 0;
     run_poll(&e, false);
@@ -8724,7 +8903,9 @@ static int tui(const char * path) {
       edited->spelling_editing = false;
     spell_service(&e, false);
     e.spell.frame++;
+    long long frame_start = monotonic_ms();
     render(&e);
+    long long frame_ms = monotonic_ms() - frame_start;
     e.spell.redraw = false;
     spell_service(&e, true);
     if (e.spell.redraw) continue;
@@ -8743,7 +8924,26 @@ static int tui(const char * path) {
         (timeout < 0 || timeout > 250)) timeout = 250;
     if (search_highlight_active(&e) && (timeout < 0 || SEARCH_BLINK_MS < timeout))
       timeout = SEARCH_BLINK_MS;
-    key_event ev = read_key_event(&e, timeout);
+    // Terminals send wheel ticks without a finger-up event. After a slow frame,
+    // drain only already queued repeats. At an edge, wait for a different input
+    // or the next background deadline without painting another identical frame.
+    bool slow = last_wheel && monotonic_ms() - wheel_started >= WHEEL_FRAME_MS;
+    long long deadline = monotonic_ms() + timeout;
+    key_event ev;
+    for (;;) {
+      long long waiting = monotonic_ms();
+      bool stale = slow && input_wait(&e, 0, false);
+      ev = read_key_event(&e, timeout);
+      if (!ev.wheel || ev.key != last_wheel ||
+          (!stale && (!stalled || monotonic_ms() - waiting >= WHEEL_IDLE_MS))) break;
+      if (timeout >= 0 && (timeout = (int)(deadline - monotonic_ms())) <= 0) {
+        ev.key = -1;
+        ev.wheel = false;
+        break;
+      }
+    }
+    last_wheel = 0;
+    stalled = false;
     status_expire(&e);
     const char * action = "ignored";
     int key = ev.key;
@@ -8757,8 +8957,7 @@ static int tui(const char * path) {
         spell_choice_key(&e, ev.spell_choice ? '0' + ev.spell_choice : 'i');
       key = -1;
     }
-    if ((!strcmp(ev.kind, "sgr-mouse") || !strcmp(ev.kind, "x10-mouse")) &&
-        (key == KEY_UP || key == KEY_DOWN || key == KEY_LEFT || key == KEY_RIGHT)) {
+    if (ev.wheel) {
       e.mouse_down = false;
       if (!e.comment_prompt) clear_mark(&e);
     }
@@ -8850,8 +9049,13 @@ static int tui(const char * path) {
       fast_insert(&e, key);
       action = "fast-insert";
     } else if (key != KEY_ESC && key != -1) {
-      dispatch(&e, key);
-      batch_queued_arrows(&e, key);
+      if (arrow_key(key) && !e.debug_recording && !e.prefix &&
+          !e.find_prompt && !active_prompt_slot(&e, &(prompt_slot){0}) && !e.replace_phase && !e.spell.choosing) {
+        last_wheel = ev.wheel ? key : 0;
+        wheel_started = monotonic_ms();
+        long long budget = WHEEL_FRAME_MS - (ev.wheel ? frame_ms : 0);
+        stalled = dispatch_arrows(&e, ev, wheel_started + budget);
+      } else dispatch(&e, key);
       if (strcmp(action, "esc-meta") != 0 && strcmp(action, "meta-repeat") != 0)
         action = "dispatch";
     }

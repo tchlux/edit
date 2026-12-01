@@ -153,7 +153,7 @@ int main(void) {
   swift_token(&g, "/* outer /* inner", "inner", "comment", 1);
   swift_token(&g, "*/ still outer", "still", "comment", 1);
   swift_token(&g, "*/ let result = true", "let", "keyword", 0);
-  grammar_advance(&g, "daemon.swift", "##\"\"\"", 5, NULL);
+  grammar_advance(&g, "daemon.swift", "##\"\"\"", 5, NULL, NULL);
   swift_token(&g, "/* text with \"\"\"#", "text", "string", 1);
   swift_token(&g, " still a string", "still", "string", 1);
   swift_token(&g, " \"\"\"##; let result = true", "let", "keyword", 0);

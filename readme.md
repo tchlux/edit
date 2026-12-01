@@ -94,7 +94,9 @@ remaining matches.
 
 ### Editing
 
-- `Tab` inserts spaces.
+- In code, `Enter` splits and indents the new line. `Tab` reindents the current
+  line from the preceding code, and `Shift-Tab` removes one indentation level.
+- `M-;` (or `Esc ;`) comments the selected lines. Repeat it to uncomment them.
 - `C-q` quotes the next key for literal insertion.
 - `C-k` cuts to the end of the line.
 - `C-o` opens a new line after point.
@@ -420,12 +422,14 @@ prefix and indentation. Marker-only lines separate paragraphs, and extra
 indentation after a comment marker preserves preformatted text such as tables.
 
 Literal tabs display at width 3 by default. Set `EDIT_TAB_WIDTH` to another
-positive integer to change that. Pressing `Tab` inserts spaces, using 2 spaces
-for JavaScript and CSS files; press `C-q Tab` for a literal tab byte.
+positive integer to change that. Code indentation uses 4 spaces in Python,
+2 in JavaScript, TypeScript and CSS, and the configured width in other
+recognized source files. In plain text, `Tab` inserts spaces at the cursor.
+Press `C-q Tab` for a literal tab byte.
 
 On macOS, Option may enter Unicode or dead-key accents instead of Meta
 commands. `edit` decodes known Option bytes for `f`, `b`, `d`, `w`, `v`, `n`,
-`p`, `r`, `<`, `>`, and `%`, but plain `Esc` is the most reliable command
+`p`, `r`, `<`, `>`, `;`, and `%`, but plain `Esc` is the most reliable command
 prefix.
 
 

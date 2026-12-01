@@ -61,8 +61,9 @@ typedef struct {
 } grammar_span;
 
 void grammar_load_default(grammar * g);
+// With a writable copy in code, mask comments as spaces and literals as identifiers.
 void grammar_advance(grammar * g, const char * path, const char * line,
-                     size_t len, int * attrs);
+                     size_t len, int * attrs, char * code);
 int grammar_load(grammar * g, const char * path);
 int grammar_highlight(grammar * g, const char * path, const char * line,
                       size_t len, grammar_span * spans, int max_spans);

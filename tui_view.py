@@ -133,6 +133,12 @@ def keys(s):
         elif s.startswith("<tab>", i):
             out += b"\t"
             i += 5
+        elif s.startswith("<shift-tab>", i):
+            out += b"\x1b[Z"
+            i += 11
+        elif s.startswith("<m-;>", i):
+            out += b"\x1b;"
+            i += 5
         elif s.startswith("<esc>", i):
             out += b"\x1b\xff"
             i += 5

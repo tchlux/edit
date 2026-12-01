@@ -1163,15 +1163,43 @@ printf '...|abc\n\n%s* 1:4\n%s\n' "$base" "$(foot 20 "")" | cmp -s - "$out"
 EDIT_TAB_WIDTH=2 ./edit --render-keys 4:20 "$(printf '\t')" "$tmp" > "$out"
 printf '..|abc\n\n%s* 1:3\n%s\n' "$base" "$(foot 20 "")" | cmp -s - "$out"
 
-js="$dir/sample.js"
-css="$dir/sample.css"
-printf 'abc\n' > "$js"
-printf 'abc\n' > "$css"
-EDIT_TAB_WIDTH=5 ./edit --render-keys 4:20 "$(printf '\t')" "$js" > "$out"
-printf '..|abc\n\nsample.js* 1:3\n%s\n' "$(foot 20 "")" | cmp -s - "$out"
+for ext in js css; do
+  code="$dir/sample.$ext"
+  printf 'a {\nvalue\n}\n' > "$code"
+  EDIT_TAB_WIDTH=5 ./edit --render-keys 6:30 "$(printf 'ne\txs')" "$code" > "$out"
+  printf 'a {\n  value\n}\n' | cmp - "$code"
+done
 
-EDIT_TAB_WIDTH=5 ./edit --render-keys 4:20 "$(printf '\t')" "$css" > "$out"
-printf '..|abc\n\nsample.css* 1:3\n%s\n' "$(foot 20 "")" | cmp -s - "$out"
+# Exercise the terminal encodings, selection boundaries, undo, and splits inside code.
+code="$dir/indent.py"
+printf 'if ready:  # header\nwork()\nnext()\n' > "$code"
+python3 ./tui_view.py 8:60 '^n^e<tab>^a<c-space>^n<m-;>^x^s' "$code" > "$out"
+printf 'if ready:  # header\n    # work()\nnext()\n' | cmp - "$code"
+python3 ./tui_view.py 8:60 '^n^n<c-space>^p<m-;>^e
+later()^x^s' "$code" > "$out"
+printf 'if ready:  # header\n    work()\n    later()\nnext()\n' | cmp - "$code"
+python3 ./tui_view.py 8:60 '^n^n^e<shift-tab>!^x^s' "$code" > "$out"
+printf 'if ready:  # header\n    work()\nlater()!\nnext()\n' | cmp - "$code"
+printf '    if x:   body()\n' > "$code"
+python3 ./tui_view.py 8:60 '^e^b^b^b^b^b^b
+^x^s' "$code" > "$out"
+printf '    if x:\n        body()\n' | cmp - "$code"
+printf 'a\n  b\nc\n' > "$code"
+python3 ./tui_view.py 8:60 '<c-space>^n^n<m-;><m-;><m-;><c-slash>^x^s' "$code" > "$out"
+printf 'a\n  b\nc\n' | cmp - "$code"
+printf 'def run(first,\n        second):  # body\n' > "$code"
+python3 ./tui_view.py 8:60 '^n^e
+call("#", 1)^x^s' "$code" > "$out"
+printf 'def run(first,\n        second):  # body\n    call("#", 1)\n' | cmp - "$code"
+printf 'value = call(first,\nsecond,\n    )' > "$code"
+python3 ./tui_view.py 8:60 '^n<tab>^n<tab>^x^s' "$code" > "$out"
+printf 'value = call(first,\n             second,\n)' | cmp - "$code"
+
+# Drag backwards across partial lines, then use the macOS Option-semicolon bytes.
+code="$dir/region.c"
+printf 'one();\n  two();\nthree();\n' > "$code"
+python3 ./tui_view.py 8:60 "$(printf '\033[<0;5;2M\033[<32;3;1M\033[<0;3;1m…')^x^s" "$code" > "$out"
+printf '// one();\n  // two();\nthree();\n' | cmp - "$code"
 
 ./edit --render-keys 4:20 "$(printf '\t')_" "$tmp" > "$out"
 printf '|abc\n\n%s 1:1\n%s\n' "$base" "$(foot 20 "undo")" | cmp -s - "$out"
@@ -2201,6 +2229,47 @@ grep -F -q "$(printf '\033[?1002l')" "$out"
 grep -F -q "$(printf '\033[?1007l')" "$out"
 
 printf 'one\ntwo\nthree\n' > "$tmp"
+EDIT_ASPELL=/nonexistent python3 -B - "$dir" <<'PY'
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+from pathlib import Path
+from tui_view import read_tui
+
+path = Path(sys.argv[1]) / "wheel.c"
+path.write_text("one\ntwo\n")
+frames = read_tui(str(path), 10, 80, "<wheel-down>" * 100 + "<wheel-up>X^x^s")
+assert path.read_text() == "one\nXtwo\n"
+assert frames.count(b"\x1b[?25h") < 15
+path.write_text("line\n" * 80)
+read_tui(str(path), 10, 80, "<down>" * 70 + "X^x^s")
+assert path.read_text().splitlines()[70] == "Xline"
+
+# Hold up a frame larger than the PTY output queue, then release it with pending
+# wheel reports, a keyboard Down in the same direction, a character, and save.
+path.write_text(("int x = 1; " * 12 + "\n") * 400)
+fd, terminal = pty.openpty()
+fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 100, 120, 0, 0))
+wheel = b"\x1b[<65;1;1M"
+with subprocess.Popen(["./edit", str(path)], stdin=terminal, stdout=terminal, stderr=terminal) as proc:
+    try:
+        frame = bytearray()
+        while b"\x1b[?25h" not in frame:
+            assert select.select([fd], [], [], 5)[0], "missing initial frame"
+            frame.extend(os.read(fd, 65536))
+        os.write(fd, wheel)
+        assert select.select([fd], [], [], 5)[0], "missing wheel frame"
+        os.write(fd, wheel * 100 + b"\x1b[BX\x18\x13\x18\x03")
+        time.sleep(0.08)
+        deadline = time.monotonic() + 5
+        while proc.poll() is None:
+            if select.select([fd], [], [], 0.02)[0]:
+                os.read(fd, 65536)
+            assert time.monotonic() < deadline, "editor stuck after scrolling"
+        assert proc.returncode == 0 and path.read_text().splitlines()[2].startswith("X")
+    finally:
+        proc.kill()
+        os.close(fd)
+        os.close(terminal)
+PY
 python3 ./tui_view.py 4:40 '<wheel-down>' "$tmp" > "$out"
 grep -q 'cursor:2:1' "$out"
 

@@ -144,7 +144,7 @@ static int _markdown_path(const char * path) {
 }
 
 static int _fortran_path(const char * path) {
-  return _suffix(path, ".f90");
+  return _suffix(path, ".f90") || _suffix(path, ".f95") || _suffix(path, ".f03") || _suffix(path, ".f08");
 }
 
 static void _paint(const char ** sgrs, size_t len, size_t start, size_t end,
@@ -944,7 +944,7 @@ static size_t _swift_literal(grammar * g, const char * line, size_t len,
 }
 
 static void _swift_scan(grammar * g, const char * line, size_t len,
-                        const char ** sgrs, int * attrs) {
+                        const char ** sgrs, int * attrs, char * code) {
   const char * class_words = "actor class enum extension protocol struct typealias associatedtype";
   const char * keywords =
     "any as async await borrowing break case catch consuming continue convenience copy default "
@@ -1021,15 +1021,17 @@ static void _swift_scan(grammar * g, const char * line, size_t len,
       if (c && strchr("-+*/%=!<>|&^~?:.,;(){}[]\\", c)) scope = "operator";
       i++;
     }
+    if (code && scope && (!strcmp(scope, "comment") || !strcmp(scope, "string")))
+      memset(code + start, *scope == 'c' ? ' ' : 'x', i - start);
     if (sgrs && scope) _paint(sgrs, len, start, i, _sgr(g, scope));
   }
 }
 
 // Advance the same lexical state for viewport checkpoints and prose spans.
 void grammar_advance(grammar * g, const char * path, const char * line,
-                     size_t len, int * attrs) {
+                     size_t len, int * attrs, char * code) {
   if (_suffix(path, ".swift")) {
-    _swift_scan(g, line, len, NULL, attrs);
+    _swift_scan(g, line, len, NULL, attrs, code);
     return;
   }
   if (_markdown_path(path) || path == NULL) {
@@ -1079,6 +1081,8 @@ void grammar_advance(grammar * g, const char * path, const char * line,
   int generic = !ext || !_word_in("c h cpp cc hpp m mm js jsx ts tsx java go rs css py pyw sh bash zsh f90", ext + 1, strlen(ext + 1));
   int triple = python || generic;
   for (size_t i = 0; i < len;) {
+    size_t start = i;
+    char mask = ' ';
     if (g->block_comment) {
       size_t j = i;
       while (j + 1 < len && !(line[j] == '*' && line[j+1] == '/')) j++;
@@ -1087,6 +1091,7 @@ void grammar_advance(grammar * g, const char * path, const char * line,
       i = closed ? j + 2 : len;
       g->block_comment = !closed;
     } else if (g->triple_quote) {
+      mask = 'x';
       size_t j = _triple_close(line + i, len - i, g->triple_quote) + i;
       int closed = j >= i + 3 && _triple_at(line, len, j - 3, g->triple_quote);
       _spell_string(line, i, closed ? j - 3 : len, g->string_interpolation, attrs);
@@ -1095,11 +1100,12 @@ void grammar_advance(grammar * g, const char * path, const char * line,
     } else if ((c_style && i + 1 < len && line[i] == '/' && line[i+1] == '/') ||
                ((python || shell || generic) && line[i] == '#') || (fortran && line[i] == '!')) {
       _spell(attrs, i + (c_style ? 2 : 1), len, 1);
-      break;
+      i = len;
     } else if (c_style && i + 1 < len && line[i] == '/' && line[i+1] == '*') {
       g->block_comment = 1;
       i += 2;
     } else if (line[i] == '\'' || line[i] == '"' || (c_style && line[i] == '`')) {
+      mask = 'x';
       char quote = line[i];
       int interpolation = 0;
       if (triple) _string_prefix(line, i, &interpolation);
@@ -1119,7 +1125,9 @@ void grammar_advance(grammar * g, const char * path, const char * line,
         else if (g->python_depth && strchr(")]}", line[i])) g->python_depth--;
       }
       i++;
+      continue;
     }
+    if (code) memset(code + start, mask, i - start);
   }
 }
 
@@ -1136,7 +1144,7 @@ int grammar_highlight(grammar * g, const char * path, const char * line,
 
   int swift = g->is_default && _suffix(path, ".swift");
   if (swift)
-    _swift_scan(g, line, len, sgrs, attrs);
+    _swift_scan(g, line, len, sgrs, attrs, NULL);
   else if (g->is_default && _markdown_path(path))
     _document_highlight(g, path, line, len, sgrs, attrs);
   else if (g->is_default && _fortran_path(path))
@@ -1162,7 +1170,7 @@ int grammar_highlight(grammar * g, const char * path, const char * line,
     }
   }
 
-  if (g->is_default && !swift) grammar_advance(g, path, line, len, attrs);
+  if (g->is_default && !swift) grammar_advance(g, path, line, len, attrs, NULL);
 
   int n_spans = 0;
   for (size_t i = 0; i < len && n_spans < max_spans; i++) {

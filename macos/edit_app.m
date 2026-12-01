@@ -354,7 +354,6 @@ static bool cell_same_text(cell *a, cell *b) {
   if (child == 0) {
     if (snapshot) setenv("EDIT_SESSION", snapshot.fileSystemRepresentation, 1);
     setenv("TERM", "xterm-256color", 1);
-    setenv("EDIT_BATCH_ARROWS", "1", 1);
     setenv("EDIT_APP", "1", 1);
     if (path) execl(edit.fileSystemRepresentation, "edit", path.fileSystemRepresentation, NULL);
     else execl(edit.fileSystemRepresentation, "edit", NULL);
@@ -756,6 +755,7 @@ static bool cell_same_text(cell *a, cell *b) {
   _ignoreScrollUntil = 0;
   if (event.keyCode == 36 || event.keyCode == 76)
     return [self sendKey:(flags & NSEventModifierFlagShift) ? "\033[13;2u" : "\r"];
+  if (event.keyCode == 48 && (flags & NSEventModifierFlagShift)) return [self sendKey:"\033[Z"];
   if (event.keyCode == 53) return [self sendKey:"\x1b"];
   if (event.keyCode == 123) return [self sendKey:"\x1b[D"];
   if (event.keyCode == 124) return [self sendKey:"\x1b[C"];
@@ -889,6 +889,7 @@ static bool cell_same_text(cell *a, cell *b) {
   CGFloat ax = fabs(dx), ay = fabs(dy);
   int sent = 0;
   if ([NSDate timeIntervalSinceReferenceDate] < _ignoreScrollUntil) return 0;
+  if (_pendingWrite.length) return 0;
   if (ax == 0 && ay == 0) return 0;
 
   if (ay >= ax) {
@@ -899,6 +900,7 @@ static bool cell_same_text(cell *a, cell *b) {
       _scrollY += (_scrollY < 0) ? step : -step;
       sent++;
     }
+    _scrollY = fmod(_scrollY, step);
   } else {
     _scrollX += dx;
     CGFloat step = precise ? cell.width : 1;
@@ -907,12 +909,15 @@ static bool cell_same_text(cell *a, cell *b) {
       _scrollX += (_scrollX < 0) ? step : -step;
       sent++;
     }
+    _scrollX = fmod(_scrollX, step);
   }
   return sent;
 }
 
 - (void)scrollWheel:(NSEvent *)event {
-  if ([NSDate timeIntervalSinceReferenceDate] < _ignoreScrollUntil) return;
+  if (event.phase & (NSEventPhaseBegan | NSEventPhaseEnded | NSEventPhaseCancelled))
+    _scrollX = _scrollY = 0;
+  if (event.momentumPhase || (event.phase & (NSEventPhaseEnded | NSEventPhaseCancelled))) return;
   [self sendScrollDeltaX:event.scrollingDeltaX y:event.scrollingDeltaY precise:event.hasPreciseScrollingDeltas];
 }
 
@@ -1079,7 +1084,9 @@ static bool cell_same_text(cell *a, cell *b) {
   [commands addItem:[NSMenuItem separatorItem]];
 
   [self addCommand:@"Insert Newline    Return" bytes:"\015" length:1 to:commands];
-  [self addCommand:@"Insert Spaces / Tab    Tab" bytes:"\011" length:1 to:commands];
+  [self addCommand:@"Indent    Tab" bytes:"\011" length:1 to:commands];
+  [self addCommand:@"Dedent    Shift Tab" bytes:"\033[Z" length:3 to:commands];
+  [self addCommand:@"Comment / Uncomment Region    Esc ;" bytes:"\033;" length:2 to:commands];
   [self addCommand:@"Quote Next Key    C-q" bytes:"\021" length:1 to:commands];
   [self addCommand:@"Open Line    C-o" bytes:"\017" length:1 to:commands];
   [self addCommand:@"Delete Character    C-d" bytes:"\004" length:1 to:commands];
@@ -1337,20 +1344,24 @@ static int ansi_self_test(void) {
   EditTerminalView *scrollView = [[EditTerminalView alloc] initForAnsiSelfTest];
   scrollView.fd = p[1];
   int sent = [scrollView sendScrollDeltaX:0 y:-100000 precise:NO];
-  int sent2 = [scrollView sendScrollDeltaX:0 y:-100000 precise:NO];
+  int sent2 = [scrollView sendScrollDeltaX:0 y:1 precise:NO];
+  CGEventRef coast = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 1, -5);
+  CGEventSetIntegerValueField(coast, kCGScrollWheelEventMomentumPhase, kCGMomentumScrollPhaseContinue);
+  [scrollView scrollWheel:[NSEvent eventWithCGEvent:coast]];
+  CFRelease(coast);
   close(p[1]);
   scrollView.fd = -1;
   char buf[2048];
   ssize_t got = read(p[0], buf, sizeof(buf));
   close(p[0]);
   const char wheel[] = "\033[<65;1;1M";
-  if (sent != SCROLL_MAX_KEYS || sent2 != SCROLL_MAX_KEYS ||
+  if (sent != SCROLL_MAX_KEYS || sent2 != 1 ||
       got != (sent + sent2) * (ssize_t)strlen(wheel)) {
     fprintf(stderr, "scroll cap failed: sent=%d sent2=%d got=%zd\n", sent, sent2, got);
     return 1;
   }
   for (ssize_t i = 0; i < got; i += (ssize_t)strlen(wheel))
-    if (memcmp(buf + i, wheel, strlen(wheel))) {
+    if (memcmp(buf + i, i < sent * (ssize_t)strlen(wheel) ? wheel : "\033[<64;1;1M", strlen(wheel))) {
       fprintf(stderr, "scroll emitted wrong wheel bytes\n");
       return 1;
     }
